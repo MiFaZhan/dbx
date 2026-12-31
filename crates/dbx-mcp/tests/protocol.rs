@@ -1,4 +1,8 @@
-use std::{collections::HashMap, sync::Arc, sync::Mutex};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::Arc,
+    sync::Mutex,
+};
 
 use async_trait::async_trait;
 use dbx_core::{
@@ -1411,9 +1415,18 @@ struct TableImportBackend {
     policy: McpGlobalPolicy,
     connections: Vec<ConnectionConfig>,
     preview_source_ref: Option<String>,
+    preview_from_file: bool,
+    import_scripts: Mutex<VecDeque<ScriptedImportOutcome>>,
     preview_requests: Mutex<Vec<dbx_core::table_import::TableImportPreviewRequest>>,
     import_requests: Mutex<Vec<dbx_core::table_import::TableImportRequest>>,
+    execute_queries: Mutex<Vec<String>>,
+    column_types: Mutex<Vec<(String, String)>>,
     released_sources: Mutex<Vec<String>>,
+}
+
+enum ScriptedImportOutcome {
+    Error(String),
+    FailedRows { rows_failed: usize, error: String },
 }
 
 #[async_trait]
@@ -1471,6 +1484,9 @@ impl DbxBackend for TableImportBackend {
         &self,
         request: dbx_core::table_import::TableImportPreviewRequest,
     ) -> Result<dbx_core::table_import::TableImportPreview, String> {
+        if self.preview_from_file {
+            return dbx_core::table_import::preview_table_import_file_with_request(request).await;
+        }
         self.preview_requests.lock().unwrap().push(request);
         Ok(dbx_core::table_import::TableImportPreview {
             file_name: "import.xlsx".to_string(),
@@ -1494,16 +1510,69 @@ impl DbxBackend for TableImportBackend {
         request: dbx_core::table_import::TableImportRequest,
     ) -> Result<dbx_core::table_import::TableImportSummary, String> {
         let import_id = request.import_id.clone();
+        let table = request.table.clone();
         self.import_requests.lock().unwrap().push(request);
-        Ok(dbx_core::table_import::TableImportSummary {
-            import_id,
-            rows_imported: 2,
-            total_rows: 2,
-            elapsed_ms: 5,
-            rows_failed: 0,
-            failures: Vec::new(),
-            failures_truncated: false,
-        })
+        match self.import_scripts.lock().unwrap().pop_front() {
+            Some(ScriptedImportOutcome::Error(error)) => Err(error),
+            Some(ScriptedImportOutcome::FailedRows { rows_failed, error }) => {
+                Ok(dbx_core::table_import::TableImportSummary {
+                    import_id,
+                    rows_imported: 0,
+                    total_rows: rows_failed,
+                    elapsed_ms: 5,
+                    rows_failed,
+                    failures: (0..rows_failed.min(10))
+                        .map(|index| dbx_core::table_import::TableImportFailure {
+                            table: table.clone(),
+                            row: index + 1,
+                            error: error.clone(),
+                        })
+                        .collect(),
+                    failures_truncated: rows_failed > 10,
+                })
+            }
+            None => Ok(dbx_core::table_import::TableImportSummary {
+                import_id,
+                rows_imported: 2,
+                total_rows: 2,
+                elapsed_ms: 5,
+                rows_failed: 0,
+                failures: Vec::new(),
+                failures_truncated: false,
+            }),
+        }
+    }
+
+    async fn get_columns(
+        &self,
+        _connection: &ConnectionConfig,
+        _database: &str,
+        _schema: &str,
+        _table: &str,
+    ) -> Result<Vec<dbx_core::db::ColumnInfo>, String> {
+        Ok(self
+            .column_types
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(name, data_type)| dbx_core::db::ColumnInfo {
+                name: name.clone(),
+                data_type: data_type.clone(),
+                ..Default::default()
+            })
+            .collect())
+    }
+
+    async fn execute_query(
+        &self,
+        _connection: &ConnectionConfig,
+        _database: &str,
+        sql: &str,
+        _max_rows: Option<usize>,
+        _timeout_secs: Option<u64>,
+    ) -> Result<dbx_core::db::QueryResult, String> {
+        self.execute_queries.lock().unwrap().push(sql.to_string());
+        Ok(empty_test_query_result())
     }
 
     async fn release_table_import_source(&self, source_ref: &str) -> Result<(), String> {
@@ -1512,10 +1581,44 @@ impl DbxBackend for TableImportBackend {
     }
 }
 
+fn empty_test_query_result() -> dbx_core::db::QueryResult {
+    dbx_core::db::QueryResult {
+        columns: Vec::new(),
+        column_types: Vec::new(),
+        deferred_large_value_cells: Vec::new(),
+        column_sortables: Vec::new(),
+        spatial_columns: Vec::new(),
+        raw_key_cells: Vec::new(),
+        raw_blob_cells: None,
+        spatial_values: Vec::new(),
+        rows: Vec::new(),
+        affected_rows: 0,
+        execution_time_ms: 0,
+        server_execute_time_us: None,
+        query_timings_ms: None,
+        truncated: false,
+        session_id: None,
+        has_more: false,
+        elasticsearch_raw_body: None,
+        messages: Vec::new(),
+    }
+}
+
 fn import_backend(
     policy: McpGlobalPolicy,
     db_type: DatabaseType,
     preview_source_ref: Option<&str>,
+) -> Arc<TableImportBackend> {
+    import_backend_with_options(policy, db_type, preview_source_ref, false, Vec::new(), Vec::new())
+}
+
+fn import_backend_with_options(
+    policy: McpGlobalPolicy,
+    db_type: DatabaseType,
+    preview_source_ref: Option<&str>,
+    preview_from_file: bool,
+    import_scripts: Vec<ScriptedImportOutcome>,
+    column_types: Vec<(String, String)>,
 ) -> Arc<TableImportBackend> {
     Arc::new(TableImportBackend {
         policy,
@@ -1532,8 +1635,12 @@ fn import_backend(
         }))
         .expect("import test connection")],
         preview_source_ref: preview_source_ref.map(str::to_owned),
+        preview_from_file,
+        import_scripts: Mutex::new(import_scripts.into_iter().collect()),
         preview_requests: Mutex::new(Vec::new()),
         import_requests: Mutex::new(Vec::new()),
+        execute_queries: Mutex::new(Vec::new()),
+        column_types: Mutex::new(column_types),
         released_sources: Mutex::new(Vec::new()),
     })
 }
@@ -1673,4 +1780,191 @@ async fn import_table_data_enforces_write_policy_and_dangerous_sql_scope() {
     assert_eq!(unsupported.is_error, Some(true));
     let text = unsupported.content[0].as_text().expect("text response").text.clone();
     assert!(text.contains("IMPORT_UNSUPPORTED"), "{text}");
+}
+
+#[tokio::test]
+async fn import_table_data_auto_widens_numeric_then_alpha_column() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let file_path = directory.path().join("numeric_then_alpha.csv");
+    let mut contents = String::from("ICCID,MSISDN\n");
+    for index in 0..100 {
+        contents.push_str(&format!("123456789012345{index:02},1380000{index:04}\n"));
+    }
+    contents.push_str("LS-003,13800000000\n");
+    std::fs::write(&file_path, contents).expect("write csv");
+
+    let backend = import_backend_with_options(
+        McpGlobalPolicy { allow_dangerous_sql: true, ..Default::default() },
+        DatabaseType::Mysql,
+        None,
+        true,
+        vec![ScriptedImportOutcome::FailedRows {
+            rows_failed: 188_356,
+            error: "Data truncated for column 'ICCID' at row 101".to_string(),
+        }],
+        vec![("ICCID".to_string(), "BIGINT".to_string()), ("MSISDN".to_string(), "BIGINT".to_string())],
+    );
+    let result = call_import_tool(
+        backend.clone(),
+        json!({
+            "connection_id": "import-conn",
+            "database": "demo",
+            "table": "numeric_then_alpha",
+            "file_path": file_path.to_string_lossy(),
+            "create_table": true
+        }),
+    )
+    .await;
+
+    assert_ne!(result.is_error, Some(true), "{result:?}");
+    let text = result.content[0].as_text().expect("text response").text.clone();
+    assert!(text.contains("Imported 2 row(s) into demo.numeric_then_alpha"), "{text}");
+    assert!(text.contains("Auto-widened 1 column(s)"), "{text}");
+    assert!(text.contains("ICCID (BIGINT -> TEXT)"), "{text}");
+    let structured = result.structured_content.expect("structured content");
+    assert_eq!(structured["rowsFailed"], 0);
+    assert_eq!(structured["widenedColumns"][0]["column"], "ICCID");
+    assert_eq!(structured["widenedColumns"][0]["originalType"], "BIGINT");
+    assert_eq!(structured["widenedColumns"][0]["targetDataType"], "TEXT");
+    assert_eq!(structured["mappings"][0]["targetDataType"], "TEXT");
+    assert!(structured["mappings"][1]["targetDataType"].is_null());
+
+    let requests = backend.import_requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[0].retain_source);
+    assert!(requests[1].retain_source);
+    assert_eq!(requests[0].mappings[0].target_data_type, None);
+    assert_eq!(requests[1].mappings[0].target_data_type.as_deref(), Some("TEXT"));
+    assert_eq!(requests[1].mappings[1].target_data_type, None);
+    drop(requests);
+    let queries = backend.execute_queries.lock().unwrap();
+    assert_eq!(queries.len(), 1);
+    assert!(queries[0].starts_with("DROP TABLE "), "{}", queries[0]);
+    assert!(queries[0].contains("numeric_then_alpha"), "{}", queries[0]);
+}
+
+#[tokio::test]
+async fn import_table_data_widens_columns_across_rounds() {
+    let backend = import_backend_with_options(
+        McpGlobalPolicy { allow_dangerous_sql: true, ..Default::default() },
+        DatabaseType::Mysql,
+        None,
+        false,
+        vec![
+            ScriptedImportOutcome::Error("ERROR 1264: Out of range value for column 'ICCID' at row 101".to_string()),
+            ScriptedImportOutcome::Error(
+                "ERROR 1366: Incorrect integer value: 'x' for column 'MSISDN' at row 102".to_string(),
+            ),
+        ],
+        vec![("ICCID".to_string(), "BIGINT".to_string()), ("MSISDN".to_string(), "BIGINT".to_string())],
+    );
+    let result = call_import_tool(
+        backend.clone(),
+        json!({
+            "connection_id": "import-conn",
+            "table": "multi_round",
+            "file_path": "/tmp/import.xlsx",
+            "create_table": true
+        }),
+    )
+    .await;
+
+    assert_ne!(result.is_error, Some(true), "{result:?}");
+    let structured = result.structured_content.expect("structured content");
+    assert_eq!(structured["widenedColumns"].as_array().unwrap().len(), 2);
+    assert_eq!(structured["widenedColumns"][0]["column"], "ICCID");
+    assert_eq!(structured["widenedColumns"][1]["column"], "MSISDN");
+    assert_eq!(backend.import_requests.lock().unwrap().len(), 3);
+    assert_eq!(backend.execute_queries.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn import_table_data_preserves_explicit_target_data_type() {
+    let backend = import_backend_with_options(
+        McpGlobalPolicy { allow_dangerous_sql: true, ..Default::default() },
+        DatabaseType::Mysql,
+        None,
+        false,
+        vec![ScriptedImportOutcome::Error(
+            "ERROR 1366: Incorrect integer value: 'LS-003' for column 'ICCID' at row 101".to_string(),
+        )],
+        vec![("ICCID".to_string(), "BIGINT".to_string())],
+    );
+    let result = call_import_tool(
+        backend.clone(),
+        json!({
+            "connection_id": "import-conn",
+            "table": "explicit_types",
+            "file_path": "/tmp/import.xlsx",
+            "create_table": true,
+            "mappings": [{
+                "source_column": "ICCID",
+                "target_data_type": "VARCHAR(32)"
+            }]
+        }),
+    )
+    .await;
+
+    assert_eq!(result.is_error, Some(true));
+    let requests = backend.import_requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].mappings[0].target_data_type.as_deref(), Some("VARCHAR(32)"));
+    drop(requests);
+    assert!(backend.execute_queries.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn import_table_data_existing_table_type_error_appends_mapping_hint() {
+    let backend = import_backend_with_options(
+        McpGlobalPolicy { allow_dangerous_sql: true, ..Default::default() },
+        DatabaseType::Mysql,
+        None,
+        false,
+        vec![ScriptedImportOutcome::Error(
+            "ERROR 1366: Incorrect integer value: 'LS-003' for column 'ICCID' at row 101".to_string(),
+        )],
+        Vec::new(),
+    );
+    let result = call_import_tool(
+        backend.clone(),
+        json!({
+            "connection_id": "import-conn",
+            "table": "existing_table",
+            "file_path": "/tmp/import.xlsx"
+        }),
+    )
+    .await;
+
+    assert_eq!(result.is_error, Some(true));
+    let text = result.content[0].as_text().expect("text response").text.clone();
+    assert!(text.contains("create_table=false"), "{text}");
+    assert!(text.contains("mappings[].target_data_type"), "{text}");
+    assert_eq!(backend.import_requests.lock().unwrap().len(), 1);
+    assert!(backend.execute_queries.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn import_table_data_retains_uploaded_source_for_create_table_and_releases_it() {
+    let backend = import_backend(
+        McpGlobalPolicy { allow_dangerous_sql: true, ..Default::default() },
+        DatabaseType::Mysql,
+        Some("source-ref"),
+    );
+    let result = call_import_tool(
+        backend.clone(),
+        json!({
+            "connection_id": "import-conn",
+            "table": "uploaded_source",
+            "file_path": "/tmp/import.xlsx",
+            "create_table": true
+        }),
+    )
+    .await;
+
+    assert_ne!(result.is_error, Some(true), "{result:?}");
+    let requests = backend.import_requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].retain_source);
+    drop(requests);
+    assert_eq!(backend.released_sources.lock().unwrap().as_slice(), ["source-ref".to_string()]);
 }

@@ -3314,12 +3314,19 @@ impl DbxMcpServer {
             batch_size: request.batch_size.unwrap_or(0),
             date_time_format: None,
             prepared_source: None,
-            retain_source: false,
+            retain_source: request.create_table,
             conflict_policy: Some(conflict_policy),
             skip_duplicate_rows: conflict_policy == dbx_core::table_import::TableImportConflictPolicy::Skip,
             continue_on_error: request.continue_on_error.unwrap_or(false),
         };
-        match self.backend.import_table_file(import_request).await {
+        let outcome =
+            self.execute_table_import_with_auto_widening(connection, &database, &schema, &table, import_request).await;
+        if request.create_table {
+            if let Some(source_ref) = preview.source_ref.as_deref() {
+                let _ = self.backend.release_table_import_source(source_ref).await;
+            }
+        }
+        match outcome.result {
             Ok(summary) => {
                 let payload = json!({
                     "preview": false,
@@ -3333,14 +3340,42 @@ impl DbxMcpServer {
                     "rowsFailed": summary.rows_failed,
                     "failures": summary.failures,
                     "failuresTruncated": summary.failures_truncated,
-                    "mappings": mappings.iter().map(column_mapping_json).collect::<Vec<_>>(),
+                    "mappings": outcome.mappings.iter().map(column_mapping_json).collect::<Vec<_>>(),
+                    "widenedColumns": widened_columns_json(&outcome.widened_columns),
                 });
                 structured_text(
                     payload,
-                    format_table_import_summary(&summary, &database, &schema, &table, request.create_table),
+                    format_table_import_summary(
+                        &summary,
+                        &database,
+                        &schema,
+                        &table,
+                        request.create_table,
+                        &outcome.widened_columns,
+                        outcome.existing_table_type_hint,
+                    ),
                 )
             }
-            Err(error) => backend_tool_error("TABLE_IMPORT_ERROR", error),
+            Err(error) => {
+                let mut message = error;
+                if outcome.existing_table_type_hint {
+                    message.push_str(TABLE_IMPORT_EXISTING_TABLE_TYPE_HINT);
+                }
+                if !outcome.widened_columns.is_empty() {
+                    message.push_str(&format!(
+                        "\nAuto-widened {} column(s) to text after type conversion errors: {}.",
+                        outcome.widened_columns.len(),
+                        format_widened_columns(&outcome.widened_columns)
+                    ));
+                }
+                let mut result = backend_tool_error("TABLE_IMPORT_ERROR", message);
+                if !outcome.widened_columns.is_empty() {
+                    result.structured_content = Some(json!({
+                        "widenedColumns": widened_columns_json(&outcome.widened_columns),
+                    }));
+                }
+                result
+            }
         }
     }
 
@@ -6647,6 +6682,95 @@ impl DbxMcpServer {
 }
 
 impl DbxMcpServer {
+    async fn execute_table_import_with_auto_widening(
+        &self,
+        connection: &ConnectionConfig,
+        database: &str,
+        schema: &str,
+        table: &str,
+        mut request: dbx_core::table_import::TableImportRequest,
+    ) -> TableImportAutoWideningOutcome {
+        let mut retries = 0usize;
+        let mut widened_columns = Vec::new();
+        let mut existing_table_type_hint = false;
+        let result = loop {
+            let mut attempt = request.clone();
+            attempt.import_id = Uuid::new_v4().to_string();
+            let result = self.backend.import_table_file(attempt).await;
+            let failure_errors = table_import_failure_errors(&result);
+            if failure_errors.is_empty() {
+                break result;
+            }
+            let type_errors = failure_errors
+                .into_iter()
+                .filter(|error| table_import_is_type_conversion_error(error))
+                .collect::<Vec<_>>();
+            if type_errors.is_empty() {
+                break result;
+            }
+            if !request.create_table {
+                existing_table_type_hint = true;
+                break result;
+            }
+            let failed_columns =
+                type_errors.iter().flat_map(|error| table_import_error_columns(error)).collect::<Vec<_>>();
+            let candidates = table_import_widenable_mapping_indexes(&request.mappings, &failed_columns);
+            if candidates.is_empty() || retries >= MAX_TABLE_IMPORT_AUTO_WIDEN_ROUNDS {
+                break result;
+            }
+            let original_types = self.table_import_column_types(connection, database, schema, table).await;
+            if let Err(drop_error) = self.drop_import_table_after_failure(connection, database, schema, table).await {
+                let failure = table_import_result_error_text(&result);
+                break Err(format!(
+                    "{failure}; failed to drop table '{table}' before retrying with widened columns: {drop_error}"
+                ));
+            }
+            let text_type = table_import_text_data_type(&connection.db_type);
+            for index in candidates {
+                let mapping = &mut request.mappings[index];
+                let column = mapping.target_column.clone();
+                mapping.target_data_type = Some(text_type.to_string());
+                let original_type = original_types
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case(&column))
+                    .map(|(_, data_type)| data_type.clone());
+                widened_columns.push(WidenedImportColumn {
+                    column,
+                    original_type,
+                    target_data_type: text_type.to_string(),
+                });
+            }
+            retries += 1;
+        };
+        TableImportAutoWideningOutcome { result, mappings: request.mappings, widened_columns, existing_table_type_hint }
+    }
+
+    async fn table_import_column_types(
+        &self,
+        connection: &ConnectionConfig,
+        database: &str,
+        schema: &str,
+        table: &str,
+    ) -> Vec<(String, String)> {
+        self.backend
+            .get_columns(connection, database, schema, table)
+            .await
+            .map(|columns| columns.into_iter().map(|column| (column.name, column.data_type)).collect())
+            .unwrap_or_default()
+    }
+
+    async fn drop_import_table_after_failure(
+        &self,
+        connection: &ConnectionConfig,
+        database: &str,
+        schema: &str,
+        table: &str,
+    ) -> Result<(), String> {
+        let qualified = dbx_core::transfer::qualified_table(table.trim(), schema, &connection.db_type, None);
+        let sql = format!("DROP TABLE {qualified}");
+        self.backend.execute_query(connection, database, &sql, None, None).await.map(|_| ())
+    }
+
     async fn list_databases_for_resolved(&self, resolved: &ResolvedConnection) -> CallToolResult {
         if resolved.connection.db_type == DatabaseType::Salesforce
             && !matches!(resolved.database_scope, DatabaseScope::None)
@@ -9880,6 +10004,157 @@ fn format_columns(columns: &[dbx_core::db::ColumnInfo]) -> String {
     markdown_table(&["Column", "Type", "Nullable", "Default", "Comment"], &rows)
 }
 
+const MAX_TABLE_IMPORT_AUTO_WIDEN_ROUNDS: usize = 3;
+const TABLE_IMPORT_EXISTING_TABLE_TYPE_HINT: &str = "\nHint: create_table=false imports into the existing table without recreating it. Pass explicit mappings[].target_data_type values (for example TEXT) to accept values that do not fit the existing column types.";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WidenedImportColumn {
+    column: String,
+    original_type: Option<String>,
+    target_data_type: String,
+}
+
+struct TableImportAutoWideningOutcome {
+    result: Result<dbx_core::table_import::TableImportSummary, String>,
+    mappings: Vec<dbx_core::table_import::TableImportColumnMapping>,
+    widened_columns: Vec<WidenedImportColumn>,
+    existing_table_type_hint: bool,
+}
+
+fn table_import_text_data_type(db_type: &DatabaseType) -> &'static str {
+    match db_type {
+        DatabaseType::SqlServer => "NVARCHAR(MAX)",
+        DatabaseType::SapHana => "NCLOB",
+        DatabaseType::Oracle
+        | DatabaseType::OceanbaseOracle
+        | DatabaseType::Dameng
+        | DatabaseType::Db2
+        | DatabaseType::Oscar => "CLOB",
+        DatabaseType::ClickHouse => "String",
+        DatabaseType::Hive
+        | DatabaseType::Transwarp
+        | DatabaseType::Kyuubi
+        | DatabaseType::Trino
+        | DatabaseType::PrestoSql
+        | DatabaseType::Databricks => "STRING",
+        _ => "TEXT",
+    }
+}
+
+fn table_import_is_type_conversion_error(error: &str) -> bool {
+    let lowered = error.to_ascii_lowercase();
+    [
+        "data truncated",
+        "incorrect integer value",
+        "incorrect decimal value",
+        "out of range value",
+        "incorrect datetime value",
+        "incorrect date value",
+    ]
+    .iter()
+    .any(|marker| lowered.contains(marker))
+}
+
+fn table_import_error_columns(error: &str) -> Vec<String> {
+    const MARKER: &str = "for column";
+    let lowered = error.to_ascii_lowercase();
+    let bytes = error.as_bytes();
+    let mut columns = Vec::new();
+    let mut cursor = 0usize;
+    while cursor < lowered.len() {
+        let Some(relative) = lowered[cursor..].find(MARKER) else { break };
+        let marker_start = cursor + relative;
+        let mut index = marker_start + MARKER.len();
+        while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+            index += 1;
+        }
+        if index < bytes.len() && matches!(bytes[index], b'\'' | b'"' | b'`') {
+            let quote = bytes[index];
+            let value_start = index + 1;
+            if let Some(relative_end) = bytes[value_start..].iter().position(|byte| *byte == quote) {
+                let value_end = value_start + relative_end;
+                if value_start < value_end {
+                    let column = &error[value_start..value_end];
+                    if !columns.iter().any(|existing: &String| existing.eq_ignore_ascii_case(column)) {
+                        columns.push(column.to_string());
+                    }
+                }
+                cursor = value_end + 1;
+                continue;
+            }
+        }
+        cursor = marker_start + MARKER.len();
+    }
+    columns
+}
+
+fn table_import_widenable_mapping_indexes(
+    mappings: &[dbx_core::table_import::TableImportColumnMapping],
+    failed_columns: &[String],
+) -> Vec<usize> {
+    let mut indexes = Vec::new();
+    for column in failed_columns {
+        let Some(index) = mappings.iter().position(|mapping| mapping.target_column.eq_ignore_ascii_case(column)) else {
+            continue;
+        };
+        if mappings[index].target_data_type.is_none() && !indexes.contains(&index) {
+            indexes.push(index);
+        }
+    }
+    indexes
+}
+
+fn table_import_failure_errors(result: &Result<dbx_core::table_import::TableImportSummary, String>) -> Vec<String> {
+    match result {
+        Ok(summary) if summary.rows_failed > 0 => {
+            if summary.failures.is_empty() {
+                vec![format!("{} row(s) failed", summary.rows_failed)]
+            } else {
+                summary.failures.iter().map(|failure| failure.error.clone()).collect()
+            }
+        }
+        Ok(_) => Vec::new(),
+        Err(error) => vec![error.clone()],
+    }
+}
+
+fn table_import_result_error_text(result: &Result<dbx_core::table_import::TableImportSummary, String>) -> String {
+    match result {
+        Ok(summary) => summary
+            .failures
+            .first()
+            .map(|failure| failure.error.clone())
+            .unwrap_or_else(|| format!("{} row(s) failed", summary.rows_failed)),
+        Err(error) => error.clone(),
+    }
+}
+
+fn format_widened_import_column(column: &WidenedImportColumn) -> String {
+    match column.original_type.as_deref().filter(|value| !value.trim().is_empty()) {
+        Some(original_type) => format!("{} ({original_type} -> {})", column.column, column.target_data_type),
+        None => format!("{} ({})", column.column, column.target_data_type),
+    }
+}
+
+fn widened_columns_json(columns: &[WidenedImportColumn]) -> Vec<serde_json::Value> {
+    columns
+        .iter()
+        .map(|column| {
+            let mut value = serde_json::Map::new();
+            value.insert("column".to_string(), json!(column.column));
+            if let Some(original_type) = column.original_type.as_deref().filter(|value| !value.trim().is_empty()) {
+                value.insert("originalType".to_string(), json!(original_type));
+            }
+            value.insert("targetDataType".to_string(), json!(column.target_data_type));
+            serde_json::Value::Object(value)
+        })
+        .collect()
+}
+
+fn format_widened_columns(columns: &[WidenedImportColumn]) -> String {
+    columns.iter().map(format_widened_import_column).collect::<Vec<_>>().join(", ")
+}
+
 fn parse_table_import_mode(value: Option<&str>) -> Result<dbx_core::table_import::TableImportMode, String> {
     use dbx_core::table_import::TableImportMode;
     let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) else {
@@ -10081,6 +10356,8 @@ fn format_table_import_summary(
     schema: &str,
     table: &str,
     created_table: bool,
+    widened_columns: &[WidenedImportColumn],
+    existing_table_type_hint: bool,
 ) -> String {
     let target = match (database.is_empty(), schema.is_empty()) {
         (true, true) => table.to_string(),
@@ -10093,6 +10370,13 @@ fn format_table_import_summary(
         message.push_str(" (table created)");
     }
     message.push('.');
+    if !widened_columns.is_empty() {
+        message.push_str(&format!(
+            "\nAuto-widened {} column(s) to text after type conversion errors: {}.",
+            widened_columns.len(),
+            format_widened_columns(widened_columns)
+        ));
+    }
     if summary.rows_failed > 0 {
         message.push_str(&format!(
             "\n{} row(s) failed{}.",
@@ -10102,6 +10386,9 @@ fn format_table_import_summary(
         for failure in summary.failures.iter().take(5) {
             message.push_str(&format!("\n- row {}: {}", failure.row, failure.error));
         }
+    }
+    if existing_table_type_hint {
+        message.push_str(TABLE_IMPORT_EXISTING_TABLE_TYPE_HINT);
     }
     message
 }
@@ -19788,8 +20075,90 @@ mod tests {
             }],
             failures_truncated: false,
         };
-        let text = format_table_import_summary(&summary, "demo", "", "t", true);
+        let text = format_table_import_summary(&summary, "demo", "", "t", true, &[], false);
         assert!(text.contains("Imported 2 row(s) into demo.t in 9 ms (table created)."), "{text}");
         assert!(text.contains("1 row(s) failed.") && text.contains("row 2: duplicate key"), "{text}");
+    }
+
+    #[test]
+    fn import_type_conversion_error_columns_are_parsed_and_filtered() {
+        for error in [
+            "ERROR 1264: Out of range value for column 'ICCID' at row 1",
+            "Data truncated for column `通道编号` at row 2",
+            "Incorrect integer value: 'LS-003' for column \"channel\" at row 3",
+            "Incorrect decimal value: 'x' for column 'amount' at row 4",
+            "Incorrect datetime value: '20210830' for column 'updated_at' at row 5",
+            "Incorrect date value: 'bad' for column 'day' at row 6",
+        ] {
+            assert!(table_import_is_type_conversion_error(error), "{error}");
+            assert_eq!(table_import_error_columns(error).len(), 1, "{error}");
+        }
+        let combined = "Data truncated for column 'a' at row 1; Out of range value for column 'b' at row 2; Data truncated for column 'A' at row 3";
+        assert_eq!(table_import_error_columns(combined), vec!["a".to_string(), "b".to_string()]);
+        assert!(!table_import_is_type_conversion_error("Duplicate entry '1' for key 'PRIMARY'"));
+        assert!(table_import_error_columns("Duplicate entry '1' for key 'PRIMARY'").is_empty());
+    }
+
+    #[test]
+    fn import_widening_skips_explicit_types_and_unknown_columns() {
+        let mappings = build_import_mappings(
+            &["ICCID".to_string(), "MSISDN".to_string(), "LEGACY".to_string()],
+            Some(&[
+                ImportTableColumnMappingRequest {
+                    source_column: "ICCID".to_string(),
+                    target_column: Some("iccid".to_string()),
+                    target_data_type: Some("VARCHAR(32)".to_string()),
+                    generator: None,
+                },
+                ImportTableColumnMappingRequest {
+                    source_column: "MSISDN".to_string(),
+                    target_column: Some("msisdn".to_string()),
+                    target_data_type: None,
+                    generator: None,
+                },
+                ImportTableColumnMappingRequest {
+                    source_column: "LEGACY".to_string(),
+                    target_column: Some("legacy".to_string()),
+                    target_data_type: None,
+                    generator: None,
+                },
+            ]),
+        )
+        .unwrap();
+        let indexes = table_import_widenable_mapping_indexes(
+            &mappings,
+            &["ICCID".to_string(), "MSISDN".to_string(), "UNKNOWN".to_string(), "legacy".to_string()],
+        );
+        assert_eq!(indexes, vec![1, 2]);
+    }
+
+    #[test]
+    fn import_summary_marks_widened_columns_and_existing_table_hint() {
+        let summary = dbx_core::table_import::TableImportSummary {
+            import_id: "id".to_string(),
+            rows_imported: 101,
+            total_rows: 101,
+            elapsed_ms: 42,
+            rows_failed: 0,
+            failures: Vec::new(),
+            failures_truncated: false,
+        };
+        let widened = vec![
+            WidenedImportColumn {
+                column: "ICCID".to_string(),
+                original_type: Some("BIGINT".to_string()),
+                target_data_type: "TEXT".to_string(),
+            },
+            WidenedImportColumn {
+                column: "channel_code".to_string(),
+                original_type: None,
+                target_data_type: "TEXT".to_string(),
+            },
+        ];
+        let text = format_table_import_summary(&summary, "demo", "", "t", true, &widened, true);
+        assert!(text.contains("Auto-widened 2 column(s)"), "{text}");
+        assert!(text.contains("ICCID (BIGINT -> TEXT)"), "{text}");
+        assert!(text.contains("channel_code (TEXT)"), "{text}");
+        assert!(text.contains("mappings[].target_data_type"), "{text}");
     }
 }
