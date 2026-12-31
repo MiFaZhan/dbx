@@ -35,6 +35,7 @@ export const MCP_TOOL_OPTIONS = [
   { name: "dbx_explain_query", labelKey: "settings.mcpToolExplainQuery" },
   { name: "dbx_execute_query", labelKey: "settings.mcpToolExecuteQuery" },
   { name: "dbx_execute_batch", labelKey: "settings.mcpToolExecuteBatch" },
+  { name: "dbx_import_table_data", labelKey: "settings.mcpToolImportTableData" },
   { name: "dbx_open_session", labelKey: "settings.mcpToolOpenSession" },
   { name: "dbx_begin_transaction", labelKey: "settings.mcpToolBeginTransaction" },
   { name: "dbx_commit_transaction", labelKey: "settings.mcpToolCommitTransaction" },

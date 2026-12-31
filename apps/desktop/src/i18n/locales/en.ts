@@ -13392,6 +13392,7 @@ export default {
     mcpToolExplainQuery: "Explain SQL query execution plan",
     mcpToolExecuteQuery: "Execute SQL / Mongo commands",
     mcpToolExecuteBatch: "Execute SQL batch",
+    mcpToolImportTableData: "Import table data",
     mcpToolOpenSession: "Open query session",
     mcpToolBeginTransaction: "Begin transaction",
     mcpToolCommitTransaction: "Commit transaction",

@@ -11289,6 +11289,7 @@ export default withEnglishFallback({
     mcpToolExplainQuery: "Wyświetl plan wykonania zapytania SQL",
     mcpToolExecuteQuery: "Wykonaj SQL / polecenia Mongo",
     mcpToolExecuteBatch: "Wykonaj partię SQL",
+    mcpToolImportTableData: "Importuj dane tabeli",
     mcpToolOpenSession: "Otwórz sesję zapytania",
     mcpToolBeginTransaction: "Rozpocznij transakcję",
     mcpToolCommitTransaction: "Zatwierdź transakcję",

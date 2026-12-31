@@ -11938,6 +11938,7 @@ export default withEnglishFallback({
     mcpToolExplainQuery: "SQL 쿼리 실행 계획 보기",
     mcpToolExecuteQuery: "SQL / Mongo 명령 실행",
     mcpToolExecuteBatch: "SQL 배치 실행",
+    mcpToolImportTableData: "테이블 데이터 가져오기",
     mcpToolOpenSession: "쿼리 세션 열기",
     mcpToolBeginTransaction: "트랜잭션 시작",
     mcpToolCommitTransaction: "트랜잭션 커밋",

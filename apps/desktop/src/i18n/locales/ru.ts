@@ -13430,6 +13430,7 @@ export default withEnglishFallback({
     mcpToolExplainQuery: "Показать план выполнения SQL-запроса",
     mcpToolExecuteQuery: "Выполнить SQL / команды Mongo",
     mcpToolExecuteBatch: "Выполнить пакет SQL",
+    mcpToolImportTableData: "Импортировать данные таблицы",
     mcpToolOpenSession: "Открыть сеанс запросов",
     mcpToolBeginTransaction: "Начать транзакцию",
     mcpToolCommitTransaction: "Зафиксировать транзакцию",

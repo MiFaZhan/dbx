@@ -585,7 +585,7 @@ pub struct TableImportPreparedSource {
     pub effective_encoding: Option<TableImportTextEncoding>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TableImportPreview {
     pub file_name: String,
@@ -596,14 +596,14 @@ pub struct TableImportPreview {
     pub size_bytes: u64,
     pub columns: Vec<String>,
     pub rows: Vec<Vec<serde_json::Value>>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub additional_inference_rows: Vec<Vec<serde_json::Value>>,
     pub total_rows: usize,
     pub total_rows_exact: bool,
     pub source_fingerprint: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effective_encoding: Option<TableImportTextEncoding>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sheets: Vec<String>,
 }
 

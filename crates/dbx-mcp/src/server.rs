@@ -460,6 +460,125 @@ pub struct DescribeTableRequest {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ImportTableColumnMappingRequest {
+    #[schemars(description = "Source column name as returned by the import preview (file header).")]
+    pub source_column: String,
+    #[serde(default)]
+    #[schemars(description = "Target table column name. Defaults to source_column.")]
+    #[schemars(extend("type" = "string"))]
+    pub target_column: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Explicit target column type used when create_table is true (for example VARCHAR(100)). Omit to infer the type from the file values."
+    )]
+    #[schemars(extend("type" = "string"))]
+    pub target_data_type: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Generated value instead of a source column: uuid, uuid_simple, current_timestamp, current_date, sequence, or fixed:<value>."
+    )]
+    #[schemars(extend("type" = "string"))]
+    pub generator: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ImportTableDataRequest {
+    #[serde(flatten)]
+    pub selector: ConnectionSelector,
+    #[schemars(description = "Database name")]
+    #[schemars(extend("type" = "string"))]
+    pub database: Option<String>,
+    #[schemars(description = "Schema name; omit to use the connection's default schema.")]
+    #[schemars(extend("type" = "string"))]
+    pub schema: Option<String>,
+    #[schemars(
+        description = "Target table name. When create_table is true the table is created with this name; otherwise it must already exist."
+    )]
+    pub table: String,
+    #[schemars(
+        description = "Absolute path of the file to import (CSV, TSV, TXT, JSON, XLSX, XLS, XLSM, SQL or Parquet). Readable by the process running the DBX backend (the MCP server for stdio mode, or the DBX Web server for Web mode)."
+    )]
+    pub file_path: String,
+    #[serde(default)]
+    #[schemars(
+        description = "When true, only parse the file and return its columns, sample rows and default column mappings without writing to the database."
+    )]
+    pub preview_only: bool,
+    #[serde(default)]
+    #[schemars(
+        description = "Create the target table from the file's header row and inferred (or target_data_type) column types before inserting rows. Fails if the table already exists. Cannot be combined with mode=truncate."
+    )]
+    pub create_table: bool,
+    #[serde(default)]
+    #[schemars(description = "append (default) adds rows to the table; truncate deletes all existing rows first.")]
+    #[schemars(extend("type" = "string"))]
+    pub mode: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Duplicate-key handling: error (default, abort the import), skip (ignore duplicate rows), or updateExisting (upsert on the target primary key; requires an existing table with a primary key)."
+    )]
+    #[schemars(extend("type" = "string"))]
+    pub conflict_policy: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "When true, keep importing after a row fails and report the failed rows. Default false aborts on the first failed row."
+    )]
+    pub continue_on_error: Option<bool>,
+    #[serde(default)]
+    #[schemars(
+        description = "Source format override: csv, tsv, delimited, json, excel, sql or parquet. Omit to infer from the file extension."
+    )]
+    #[schemars(extend("type" = "string"))]
+    pub source_format: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Workbook sheet name (Excel files). Omit to use the active sheet or sheet_index.")]
+    #[schemars(extend("type" = "string"))]
+    pub sheet_name: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Zero-based workbook sheet index (Excel files).")]
+    #[schemars(extend("type" = "integer"))]
+    pub sheet_index: Option<usize>,
+    #[serde(default)]
+    #[schemars(description = "Whether the first data row contains column headers. Default true.")]
+    pub has_header: Option<bool>,
+    #[serde(default)]
+    #[schemars(description = "1-based first data row number (overrides has_header).")]
+    #[schemars(extend("type" = "integer"))]
+    pub data_start_row: Option<usize>,
+    #[serde(default)]
+    #[schemars(description = "1-based last data row number; omit to read through the end of the file.")]
+    #[schemars(extend("type" = "integer"))]
+    pub last_data_row: Option<usize>,
+    #[serde(default)]
+    #[schemars(description = "Field delimiter for CSV/TSV/delimited text. Omit to detect the delimiter.")]
+    #[schemars(extend("type" = "string"))]
+    pub delimiter: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Text encoding: auto (default), utf8, gbk, windows1252, utf16Le or utf16Be.")]
+    #[schemars(extend("type" = "string"))]
+    pub encoding: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Trim surrounding whitespace from text values.")]
+    pub trim_values: Option<bool>,
+    #[serde(default)]
+    #[schemars(description = "Treat empty fields as NULL. Default true.")]
+    pub empty_string_as_null: Option<bool>,
+    #[serde(default)]
+    #[schemars(description = "Maximum number of sample rows returned by preview_only (default 50, capped at 200).")]
+    #[schemars(extend("type" = "integer"))]
+    pub max_preview_rows: Option<usize>,
+    #[serde(default)]
+    #[schemars(description = "Rows per INSERT batch. Omit to use the database-specific default.")]
+    #[schemars(extend("type" = "integer"))]
+    pub batch_size: Option<usize>,
+    #[serde(default)]
+    #[schemars(
+        description = "Explicit column mappings. Omit to map every source column to the target column with the same name."
+    )]
+    pub mappings: Option<Vec<ImportTableColumnMappingRequest>>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ListRoutinesRequest {
     #[serde(flatten)]
     pub selector: ConnectionSelector,
@@ -3013,6 +3132,215 @@ impl DbxMcpServer {
                 structured_text(json!({ "columns": entries }), output)
             }
             Err(error) => tool_error("TABLE_DESCRIPTION_ERROR", error),
+        }
+    }
+
+    #[tool(
+        name = "dbx_import_table_data",
+        description = "Import a CSV/TSV/JSON/Excel/SQL/Parquet file into a database table using DBX's native table importer (column parsing, type inference, table creation and batch inserts). Set create_table=true to create the target table from the file header and inferred column types, or leave it false to append to an existing table. Set preview_only=true to inspect columns, sample rows and default mappings without writing.",
+        annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = false, open_world_hint = false)
+    )]
+    async fn import_table_data(&self, Parameters(request): Parameters<ImportTableDataRequest>) -> CallToolResult {
+        if let Err(error) = self.ensure_tool_allowed("dbx_import_table_data").await {
+            return error;
+        }
+        let resolved = match self.resolve_connection(&request.selector).await {
+            Ok(resolved) => resolved,
+            Err(error) => return error,
+        };
+        let connection = &resolved.connection;
+        if !dbx_core::mcp_catalog::descriptor("dbx_import_table_data")
+            .is_some_and(|descriptor| descriptor.coverage.database_types().contains(&connection.db_type))
+        {
+            return tool_error(
+                "IMPORT_UNSUPPORTED",
+                format!("Table import is not supported on {} connections.", connection.db_type.as_str()),
+            );
+        }
+        let database = match self.resolve_database(request.database.clone(), &resolved) {
+            Ok(database) => database,
+            Err(error) => return error,
+        };
+        let schema = match self.resolve_schema(request.schema.clone()) {
+            Ok(schema) => schema,
+            Err(error) => return error,
+        };
+        let table = request.table.trim().to_string();
+        if table.is_empty() {
+            return tool_error("INVALID_ARGUMENTS", "table must not be empty.");
+        }
+        let file_path = request.file_path.trim().to_string();
+        if file_path.is_empty() {
+            return tool_error("INVALID_ARGUMENTS", "file_path must not be empty.");
+        }
+        let mode = match parse_table_import_mode(request.mode.as_deref()) {
+            Ok(mode) => mode,
+            Err(error) => return tool_error("INVALID_ARGUMENTS", error),
+        };
+        let conflict_policy = match parse_table_import_conflict_policy(request.conflict_policy.as_deref()) {
+            Ok(policy) => policy,
+            Err(error) => return tool_error("INVALID_ARGUMENTS", error),
+        };
+        let source_format = match parse_table_import_source_format(request.source_format.as_deref()) {
+            Ok(source_format) => source_format,
+            Err(error) => return tool_error("INVALID_ARGUMENTS", error),
+        };
+        let encoding = match parse_table_import_encoding(request.encoding.as_deref()) {
+            Ok(encoding) => encoding,
+            Err(error) => return tool_error("INVALID_ARGUMENTS", error),
+        };
+        if request.create_table && matches!(&mode, dbx_core::table_import::TableImportMode::Truncate) {
+            return tool_error("INVALID_ARGUMENTS", "create_table cannot be combined with mode=truncate.");
+        }
+        let dangerous_import =
+            request.create_table || matches!(&mode, dbx_core::table_import::TableImportMode::Truncate);
+        if !request.preview_only {
+            let access = match self.backend.load_mcp_access_policy().await {
+                Ok(access) => access,
+                Err(error) => return backend_tool_error("MCP_POLICY_UNAVAILABLE", error),
+            };
+            let scoped_access = access.resolve(&resolved.group_ids, &connection.id, None);
+            let effective_level = access
+                .toolset_ceiling(&connection.id, "sql.query")
+                .map_or(scoped_access.level, |ceiling| scoped_access.level.min(ceiling));
+            if !scoped_access.visible {
+                return tool_error("SCOPE_OUT_OF_POLICY", "The connection is not allowed by DBX MCP settings.");
+            }
+            if effective_level < McpAccessLevel::Write {
+                return tool_error(
+                    "MCP_READ_ONLY",
+                    "The effective MCP permission for this connection is read-only. Table import blocked.",
+                );
+            }
+            let policy =
+                effective_policy_for_database_with_groups(&resolved.policy, &resolved.group_ids, connection, &database);
+            if policy.read_only {
+                return tool_error(
+                    "MCP_READ_ONLY",
+                    format!("MCP execution permission for database \"{database}\" is read-only. Table import blocked."),
+                );
+            }
+            if connection.read_only {
+                return tool_error(
+                    "CONNECTION_READ_ONLY",
+                    format!(
+                        "Connection \"{}\" has read-only protection enabled. Table import blocked.",
+                        connection.name
+                    ),
+                );
+            }
+            if dangerous_import && !policy.allow_dangerous_sql {
+                return tool_error(
+                    "SQL_BLOCKED",
+                    "High-risk SQL (CREATE TABLE / TRUNCATE) is disabled in DBX MCP settings.",
+                );
+            }
+            if is_production_database(connection, &database) {
+                return tool_error("PRODUCTION_WRITE_BLOCKED", "MCP cannot import data into a production database.");
+            }
+        }
+        let mut parse_options = dbx_core::table_import::TableImportParseOptions::default();
+        parse_options.delimiter = request.delimiter.clone().filter(|value| !value.is_empty());
+        if encoding.is_some() {
+            parse_options.encoding = encoding;
+        }
+        parse_options.has_header = request.has_header;
+        parse_options.data_start_row = request.data_start_row;
+        parse_options.last_data_row = request.last_data_row;
+        if let Some(trim_values) = request.trim_values {
+            parse_options.trim_values = Some(trim_values);
+        }
+        if let Some(empty_string_as_null) = request.empty_string_as_null {
+            parse_options.empty_string_as_null = Some(empty_string_as_null);
+        }
+        parse_options.sheet_name = request.sheet_name.clone().filter(|value| !value.is_empty());
+        parse_options.sheet_index = request.sheet_index;
+        let preview_request = dbx_core::table_import::TableImportPreviewRequest {
+            file_path,
+            connection_id: Some(connection.id.clone()),
+            database: (!database.is_empty()).then(|| database.clone()),
+            source_ref: None,
+            source_format,
+            parse_options: parse_options.clone(),
+            preview_limit: Some(request.max_preview_rows.map(|limit| limit.clamp(1, 200)).unwrap_or(50)),
+        };
+        let preview = match self.backend.preview_table_import(preview_request).await {
+            Ok(preview) => preview,
+            Err(error) => return backend_tool_error("TABLE_IMPORT_ERROR", error),
+        };
+        let mappings = match build_import_mappings(&preview.columns, request.mappings.as_deref()) {
+            Ok(mappings) => mappings,
+            Err(error) => {
+                if let Some(source_ref) = preview.source_ref.as_deref() {
+                    let _ = self.backend.release_table_import_source(source_ref).await;
+                }
+                return tool_error("INVALID_ARGUMENTS", error);
+            }
+        };
+        if request.preview_only {
+            if let Some(source_ref) = preview.source_ref.as_deref() {
+                let _ = self.backend.release_table_import_source(source_ref).await;
+            }
+            let payload = json!({
+                "preview": true,
+                "fileName": preview.file_name,
+                "fileType": preview.file_type,
+                "sizeBytes": preview.size_bytes,
+                "columns": preview.columns,
+                "rows": preview.rows,
+                "totalRows": preview.total_rows,
+                "totalRowsExact": preview.total_rows_exact,
+                "sheets": preview.sheets,
+                "database": database,
+                "schema": schema,
+                "table": table,
+                "mappings": mappings.iter().map(column_mapping_json).collect::<Vec<_>>(),
+            });
+            return structured_text(payload, format_table_import_preview(&preview, &mappings));
+        }
+        let import_request = dbx_core::table_import::TableImportRequest {
+            import_id: Uuid::new_v4().to_string(),
+            connection_id: connection.id.clone(),
+            database: database.clone(),
+            schema: schema.clone(),
+            table: table.clone(),
+            file_path: preview.file_path.clone(),
+            source_ref: preview.source_ref.clone(),
+            source_format,
+            parse_options,
+            mappings: mappings.clone(),
+            mode,
+            create_table: request.create_table,
+            batch_size: request.batch_size.unwrap_or(0),
+            date_time_format: None,
+            prepared_source: None,
+            retain_source: false,
+            conflict_policy: Some(conflict_policy),
+            skip_duplicate_rows: conflict_policy == dbx_core::table_import::TableImportConflictPolicy::Skip,
+            continue_on_error: request.continue_on_error.unwrap_or(false),
+        };
+        match self.backend.import_table_file(import_request).await {
+            Ok(summary) => {
+                let payload = json!({
+                    "preview": false,
+                    "database": database,
+                    "schema": schema,
+                    "table": table,
+                    "createdTable": request.create_table,
+                    "rowsImported": summary.rows_imported,
+                    "totalRows": summary.total_rows,
+                    "elapsedMs": summary.elapsed_ms,
+                    "rowsFailed": summary.rows_failed,
+                    "failures": summary.failures,
+                    "failuresTruncated": summary.failures_truncated,
+                    "mappings": mappings.iter().map(column_mapping_json).collect::<Vec<_>>(),
+                });
+                structured_text(
+                    payload,
+                    format_table_import_summary(&summary, &database, &schema, &table, request.create_table),
+                )
+            }
+            Err(error) => backend_tool_error("TABLE_IMPORT_ERROR", error),
         }
     }
 
@@ -9552,6 +9880,232 @@ fn format_columns(columns: &[dbx_core::db::ColumnInfo]) -> String {
     markdown_table(&["Column", "Type", "Nullable", "Default", "Comment"], &rows)
 }
 
+fn parse_table_import_mode(value: Option<&str>) -> Result<dbx_core::table_import::TableImportMode, String> {
+    use dbx_core::table_import::TableImportMode;
+    let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(TableImportMode::Append);
+    };
+    match value.to_ascii_lowercase().as_str() {
+        "append" => Ok(TableImportMode::Append),
+        "truncate" => Ok(TableImportMode::Truncate),
+        other => Err(format!("Invalid mode \"{other}\": expected append or truncate.")),
+    }
+}
+
+fn parse_table_import_conflict_policy(
+    value: Option<&str>,
+) -> Result<dbx_core::table_import::TableImportConflictPolicy, String> {
+    use dbx_core::table_import::TableImportConflictPolicy;
+    let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(TableImportConflictPolicy::Error);
+    };
+    match value.to_ascii_lowercase().replace('-', "_").as_str() {
+        "error" => Ok(TableImportConflictPolicy::Error),
+        "skip" => Ok(TableImportConflictPolicy::Skip),
+        "updateexisting" | "update_existing" => Ok(TableImportConflictPolicy::UpdateExisting),
+        other => Err(format!("Invalid conflict_policy \"{other}\": expected error, skip or updateExisting.")),
+    }
+}
+
+fn parse_table_import_source_format(
+    value: Option<&str>,
+) -> Result<Option<dbx_core::table_import::TableImportSourceFormat>, String> {
+    let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    let normalized = match value.to_ascii_lowercase().as_str() {
+        "csv" => "csv",
+        "tsv" => "tsv",
+        "delimited" | "txt" => "delimited",
+        "json" => "json",
+        "excel" | "xlsx" | "xls" | "xlsm" => "excel",
+        "sql" => "sql",
+        "parquet" => "parquet",
+        other => {
+            return Err(format!(
+                "Invalid source_format \"{other}\": expected csv, tsv, delimited, json, excel, sql or parquet."
+            ))
+        }
+    };
+    serde_json::from_value(serde_json::Value::String(normalized.to_string()))
+        .map(Some)
+        .map_err(|error| format!("Invalid source_format: {error}"))
+}
+
+fn parse_table_import_encoding(
+    value: Option<&str>,
+) -> Result<Option<dbx_core::table_import::TableImportTextEncoding>, String> {
+    let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    let normalized = match value.to_ascii_lowercase().replace(['_', '-'], "").as_str() {
+        "auto" => "auto",
+        "utf8" => "utf8",
+        "gbk" | "gb18030" => "gbk",
+        "windows1252" | "cp1252" => "windows1252",
+        "utf16le" => "utf16Le",
+        "utf16be" => "utf16Be",
+        other => {
+            return Err(format!(
+                "Invalid encoding \"{other}\": expected auto, utf8, gbk, windows1252, utf16Le or utf16Be."
+            ))
+        }
+    };
+    serde_json::from_value(serde_json::Value::String(normalized.to_string()))
+        .map(Some)
+        .map_err(|error| format!("Invalid encoding: {error}"))
+}
+
+fn build_import_mappings(
+    columns: &[String],
+    requested: Option<&[ImportTableColumnMappingRequest]>,
+) -> Result<Vec<dbx_core::table_import::TableImportColumnMapping>, String> {
+    use dbx_core::table_import::TableImportColumnMapping;
+    match requested {
+        Some(requested) => {
+            if requested.is_empty() {
+                return Err("mappings must map at least one column.".to_string());
+            }
+            requested
+                .iter()
+                .map(|mapping| {
+                    let source_column = mapping.source_column.trim().to_string();
+                    let target_column = mapping
+                        .target_column
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .map(ToOwned::to_owned)
+                        .unwrap_or_else(|| source_column.clone());
+                    if target_column.is_empty() {
+                        return Err(format!("Target column cannot be empty for source column \"{source_column}\"."));
+                    }
+                    let generator = mapping
+                        .generator
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .map(ToOwned::to_owned);
+                    if generator.is_none() && !columns.iter().any(|column| column == &source_column) {
+                        return Err(format!(
+                            "Source column \"{source_column}\" was not found in the file. Available columns: {}.",
+                            columns.join(", ")
+                        ));
+                    }
+                    Ok(TableImportColumnMapping {
+                        source_column,
+                        target_column,
+                        target_data_type: mapping
+                            .target_data_type
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|value| !value.is_empty())
+                            .map(ToOwned::to_owned),
+                        generator,
+                    })
+                })
+                .collect()
+        }
+        None => Ok(columns
+            .iter()
+            .map(|column| TableImportColumnMapping {
+                source_column: column.clone(),
+                target_column: column.clone(),
+                target_data_type: None,
+                generator: None,
+            })
+            .collect()),
+    }
+}
+
+fn column_mapping_json(mapping: &dbx_core::table_import::TableImportColumnMapping) -> serde_json::Value {
+    json!({
+        "sourceColumn": mapping.source_column,
+        "targetColumn": mapping.target_column,
+        "targetDataType": mapping.target_data_type,
+        "generator": mapping.generator,
+    })
+}
+
+fn import_preview_cell(value: &serde_json::Value) -> String {
+    let text = match value {
+        serde_json::Value::Null => "NULL".to_string(),
+        serde_json::Value::String(value) => value.clone(),
+        other => other.to_string(),
+    };
+    const MAX_PREVIEW_CELL_CHARS: usize = 80;
+    if text.chars().count() > MAX_PREVIEW_CELL_CHARS {
+        format!("{}...", text.chars().take(MAX_PREVIEW_CELL_CHARS).collect::<String>())
+    } else {
+        text
+    }
+}
+
+fn format_table_import_preview(
+    preview: &dbx_core::table_import::TableImportPreview,
+    mappings: &[dbx_core::table_import::TableImportColumnMapping],
+) -> String {
+    let mut lines = vec![
+        format!("File: {} ({}, {} bytes)", preview.file_name, preview.file_type, preview.size_bytes),
+        format!(
+            "Rows: {}{} | Columns: {}",
+            preview.total_rows,
+            if preview.total_rows_exact { "" } else { "+" },
+            preview.columns.join(", ")
+        ),
+    ];
+    if !preview.sheets.is_empty() {
+        lines.push(format!("Sheets: {}", preview.sheets.join(", ")));
+    }
+    lines.push(format!(
+        "Mappings: {}",
+        mappings
+            .iter()
+            .map(|mapping| format!("{} -> {}", mapping.source_column, mapping.target_column))
+            .collect::<Vec<_>>()
+            .join(", ")
+    ));
+    if !preview.rows.is_empty() {
+        lines.push(String::new());
+        let headers = preview.columns.iter().map(String::as_str).collect::<Vec<_>>();
+        let rows =
+            preview.rows.iter().map(|row| row.iter().map(import_preview_cell).collect::<Vec<_>>()).collect::<Vec<_>>();
+        lines.push(markdown_table(&headers, &rows));
+    }
+    lines.join("\n")
+}
+
+fn format_table_import_summary(
+    summary: &dbx_core::table_import::TableImportSummary,
+    database: &str,
+    schema: &str,
+    table: &str,
+    created_table: bool,
+) -> String {
+    let target = match (database.is_empty(), schema.is_empty()) {
+        (true, true) => table.to_string(),
+        (false, true) => format!("{database}.{table}"),
+        (true, false) => format!("{schema}.{table}"),
+        (false, false) => format!("{database}.{schema}.{table}"),
+    };
+    let mut message = format!("Imported {} row(s) into {target} in {} ms", summary.rows_imported, summary.elapsed_ms);
+    if created_table {
+        message.push_str(" (table created)");
+    }
+    message.push('.');
+    if summary.rows_failed > 0 {
+        message.push_str(&format!(
+            "\n{} row(s) failed{}.",
+            summary.rows_failed,
+            if summary.failures_truncated { " (list truncated)" } else { "" }
+        ));
+        for failure in summary.failures.iter().take(5) {
+            message.push_str(&format!("\n- row {}: {}", failure.row, failure.error));
+        }
+    }
+    message
+}
+
 fn markdown_table(headers: &[&str], rows: &[Vec<String>]) -> String {
     let mut output = format!("| {} |\n| {} |", headers.join(" | "), vec!["---"; headers.len()].join(" | "));
     for row in rows {
@@ -13191,9 +13745,9 @@ mod tests {
         // 22 product-provider tools (14 Nacos + 8 Consul), plus the three
         // runtime-selectable plugin meta tools retained by auto mode.
         #[cfg(feature = "mq-admin")]
-        assert_eq!(tools.len(), 54);
+        assert_eq!(tools.len(), 55);
         #[cfg(not(feature = "mq-admin"))]
-        assert_eq!(tools.len(), 52);
+        assert_eq!(tools.len(), 53);
         assert!(names.contains(&"dbx_nacos_get_config") && names.contains(&"dbx_consul_kv_get"));
         #[cfg(feature = "mq-admin")]
         assert!(names.contains(&"dbx_peek_messages"));
@@ -13835,9 +14389,9 @@ mod tests {
         let names = server.tool_router.list_all().into_iter().map(|tool| tool.name).collect::<Vec<_>>();
         // Product tools stay available: they are bound to in-scope connections.
         #[cfg(feature = "mq-admin")]
-        assert_eq!(names.len(), 45);
+        assert_eq!(names.len(), 46);
         #[cfg(not(feature = "mq-admin"))]
-        assert_eq!(names.len(), 43);
+        assert_eq!(names.len(), 44);
         assert!(!names.iter().any(|name| name == "dbx_add_connection"));
         assert!(!names.iter().any(|name| name == "dbx_update_connection"));
         assert!(!names.iter().any(|name| name == "dbx_duplicate_connection"));
@@ -19116,5 +19670,126 @@ mod tests {
         assert_eq!(s2["result"]["rows"], json!([[3]]));
         assert_eq!(s2["has_more"], json!(false));
         assert!(s2.get("next_cursor").is_none());
+    }
+
+    #[test]
+    fn import_table_arg_parsers_accept_canonical_and_common_aliases() {
+        use dbx_core::table_import::{
+            TableImportConflictPolicy, TableImportMode, TableImportSourceFormat, TableImportTextEncoding,
+        };
+        assert!(matches!(parse_table_import_mode(None), Ok(TableImportMode::Append)));
+        assert!(matches!(parse_table_import_mode(Some("truncate")), Ok(TableImportMode::Truncate)));
+        assert!(parse_table_import_mode(Some("replace")).is_err());
+
+        assert!(matches!(parse_table_import_conflict_policy(None), Ok(TableImportConflictPolicy::Error)));
+        assert!(matches!(
+            parse_table_import_conflict_policy(Some("updateExisting")),
+            Ok(TableImportConflictPolicy::UpdateExisting)
+        ));
+        assert!(matches!(
+            parse_table_import_conflict_policy(Some("update_existing")),
+            Ok(TableImportConflictPolicy::UpdateExisting)
+        ));
+        assert!(parse_table_import_conflict_policy(Some("ignore")).is_err());
+
+        assert!(matches!(parse_table_import_source_format(None), Ok(None)));
+        assert!(matches!(parse_table_import_source_format(Some("xlsx")), Ok(Some(TableImportSourceFormat::Excel))));
+        assert!(matches!(parse_table_import_source_format(Some("txt")), Ok(Some(TableImportSourceFormat::Delimited))));
+        assert!(parse_table_import_source_format(Some("pb")).is_err());
+
+        assert!(matches!(parse_table_import_encoding(None), Ok(None)));
+        assert!(matches!(parse_table_import_encoding(Some("UTF-16LE")), Ok(Some(TableImportTextEncoding::Utf16Le))));
+        assert!(parse_table_import_encoding(Some("latin9")).is_err());
+    }
+
+    #[test]
+    fn import_mappings_default_to_header_names_and_validate_explicit_columns() {
+        let columns = vec!["ICCID".to_string(), "MSISDN".to_string()];
+        let automatic = build_import_mappings(&columns, None).unwrap();
+        assert_eq!(
+            automatic
+                .iter()
+                .map(|mapping| (mapping.source_column.as_str(), mapping.target_column.as_str()))
+                .collect::<Vec<_>>(),
+            vec![("ICCID", "ICCID"), ("MSISDN", "MSISDN")]
+        );
+
+        let explicit = build_import_mappings(
+            &columns,
+            Some(&[
+                ImportTableColumnMappingRequest {
+                    source_column: "ICCID".to_string(),
+                    target_column: Some("iccid".to_string()),
+                    target_data_type: Some("VARCHAR(32)".to_string()),
+                    generator: None,
+                },
+                ImportTableColumnMappingRequest {
+                    source_column: String::new(),
+                    target_column: Some("id".to_string()),
+                    target_data_type: Some("BIGINT".to_string()),
+                    generator: Some("sequence".to_string()),
+                },
+            ]),
+        )
+        .unwrap();
+        assert_eq!(explicit[0].target_column, "iccid");
+        assert_eq!(explicit[0].target_data_type.as_deref(), Some("VARCHAR(32)"));
+        assert_eq!(explicit[1].generator.as_deref(), Some("sequence"));
+
+        let missing = build_import_mappings(
+            &columns,
+            Some(&[ImportTableColumnMappingRequest {
+                source_column: "NOPE".to_string(),
+                target_column: None,
+                target_data_type: None,
+                generator: None,
+            }]),
+        )
+        .unwrap_err();
+        assert!(missing.contains("NOPE") && missing.contains("ICCID"), "{missing}");
+
+        let empty = build_import_mappings(&columns, Some(&[])).unwrap_err();
+        assert!(empty.contains("at least one column"), "{empty}");
+    }
+
+    #[test]
+    fn format_import_preview_and_summary_escape_cells() {
+        let preview = dbx_core::table_import::TableImportPreview {
+            file_name: "a.xlsx".to_string(),
+            file_path: "/tmp/a.xlsx".to_string(),
+            source_ref: None,
+            file_type: "xlsx".to_string(),
+            size_bytes: 12,
+            columns: vec!["ICCID".to_string(), "MSISDN".to_string()],
+            rows: vec![vec![serde_json::json!("8986|0"), serde_json::json!(null)]],
+            additional_inference_rows: Vec::new(),
+            total_rows: 3,
+            total_rows_exact: false,
+            source_fingerprint: "fp".to_string(),
+            effective_encoding: None,
+            sheets: Vec::new(),
+        };
+        let mappings = build_import_mappings(&preview.columns, None).unwrap();
+        let text = format_table_import_preview(&preview, &mappings);
+        assert!(text.contains("Rows: 3+ | Columns: ICCID, MSISDN"), "{text}");
+        assert!(text.contains("ICCID -> ICCID"), "{text}");
+        assert!(text.contains("8986\\|0"), "{text}");
+
+        let summary = dbx_core::table_import::TableImportSummary {
+            import_id: "id".to_string(),
+            rows_imported: 2,
+            total_rows: 3,
+            elapsed_ms: 9,
+            rows_failed: 1,
+            failures: vec![dbx_core::table_import::TableImportFailure {
+                table: "t".to_string(),
+                row: 2,
+                error: "duplicate key".to_string(),
+            }],
+            failures_truncated: false,
+        };
+        let text = format_table_import_summary(&summary, "demo", "", "t", true);
+        assert!(text.contains("Imported 2 row(s) into demo.t in 9 ms (table created)."), "{text}");
+        assert!(text.contains("1 row(s) failed.") && text.contains("row 2: duplicate key"), "{text}");
     }
 }

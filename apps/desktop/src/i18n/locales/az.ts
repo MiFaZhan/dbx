@@ -10400,6 +10400,7 @@ export default withEnglishFallback({
     mcpToolExplainQuery: "SQL sorğusunun icra planını göstər",
     mcpToolExecuteQuery: "SQL / Mongo əmrlərini icra et",
     mcpToolExecuteBatch: "SQL əmrlərini toplu icra et",
+    mcpToolImportTableData: "Cədvəl məlumatlarını idxal et",
     mcpToolOpenSession: "Sorğu sessiyasını aç",
     mcpToolBeginTransaction: "Tranzaksiyanı başlat",
     mcpToolCommitTransaction: "Tranzaksiyanı təsdiqlə",

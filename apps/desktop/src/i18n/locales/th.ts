@@ -13800,6 +13800,7 @@ export default withEnglishFallback({
     mcpToolExplainQuery: "ดูแผนการทำงานของคิวรี SQL",
     mcpToolExecuteQuery: "เรียกใช้คำสั่ง SQL / Mongo",
     mcpToolExecuteBatch: "เรียกใช้ SQL Batch",
+    mcpToolImportTableData: "นำเข้าข้อมูลตาราง",
     mcpToolOpenSession: "เปิดเซสชัน Query",
     mcpToolBeginTransaction: "เริ่ม Transaction",
     mcpToolCommitTransaction: "Commit Transaction",

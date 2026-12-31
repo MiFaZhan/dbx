@@ -472,6 +472,30 @@ pub trait DbxBackend: Send + Sync {
         let _ = (connection, database, schema, sql, timeout_secs);
         Err("Execution plan inspection is not supported by this backend.".to_string())
     }
+    /// Parse an import source file with the native table importer so the MCP
+    /// layer can inspect its columns and build column mappings. In Web mode
+    /// the file is uploaded to the DBX Web server first and the returned
+    /// preview carries the server-side path/source reference for execution.
+    async fn preview_table_import(
+        &self,
+        request: dbx_core::table_import::TableImportPreviewRequest,
+    ) -> Result<dbx_core::table_import::TableImportPreview, String> {
+        let _ = request;
+        Err("Table file import is not supported by this backend.".to_string())
+    }
+    /// Execute a table import prepared from [`preview_table_import`].
+    async fn import_table_file(
+        &self,
+        request: dbx_core::table_import::TableImportRequest,
+    ) -> Result<dbx_core::table_import::TableImportSummary, String> {
+        let _ = request;
+        Err("Table file import is not supported by this backend.".to_string())
+    }
+    /// Drop an uploaded preview source that will not be imported (Web mode).
+    async fn release_table_import_source(&self, source_ref: &str) -> Result<(), String> {
+        let _ = source_ref;
+        Ok(())
+    }
     async fn open_transaction_owner(
         &self,
         connection: &ConnectionConfig,
@@ -1002,6 +1026,23 @@ impl WebBackend {
         Ok(())
     }
 
+    fn authorized_request(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        cookie: Option<String>,
+    ) -> reqwest::RequestBuilder {
+        let mut request =
+            self.client.request(method, format!("{}{}", self.base_url, path)).header("x-dbx-mcp-request", "1");
+        for (name, value) in &self.headers {
+            request = request.header(name, value);
+        }
+        if let Some(cookie) = cookie {
+            request = request.header(reqwest::header::COOKIE, format!("dbx_session={cookie}"));
+        }
+        request
+    }
+
     async fn request(
         &self,
         method: reqwest::Method,
@@ -1012,16 +1053,7 @@ impl WebBackend {
         let mut retried = false;
         loop {
             let cookie = self.auth.lock().await.session_cookie.clone();
-            let mut request = self
-                .client
-                .request(method.clone(), format!("{}{}", self.base_url, path))
-                .header("x-dbx-mcp-request", "1");
-            for (name, value) in &self.headers {
-                request = request.header(name, value);
-            }
-            if let Some(cookie) = cookie {
-                request = request.header(reqwest::header::COOKIE, format!("dbx_session={cookie}"));
-            }
+            let mut request = self.authorized_request(method.clone(), path, cookie);
             if let Some(body) = body.as_ref() {
                 request = request.json(body);
             }
@@ -1039,6 +1071,162 @@ impl WebBackend {
             let details = response.text().await.unwrap_or_default();
             return Err(format!("API request {path} failed: {status} {details}"));
         }
+    }
+
+    /// Upload an import source file to the DBX Web server's import staging
+    /// directory and return its parsed preview. The streaming multipart body is
+    /// rebuilt on a 401 re-login because a file stream cannot be replayed.
+    async fn upload_table_import_preview(
+        &self,
+        request: dbx_core::table_import::TableImportPreviewRequest,
+    ) -> Result<dbx_core::table_import::TableImportPreview, String> {
+        use futures::StreamExt;
+
+        let path = PathBuf::from(&request.file_path);
+        let file_name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| !name.is_empty())
+            .ok_or_else(|| format!("Import file path must name a file: {}", request.file_path))?
+            .to_string();
+        let file_len = tokio::fs::metadata(&path)
+            .await
+            .map_err(|error| format!("Failed to read import file {}: {error}", path.display()))?
+            .len();
+        let boundary = format!("----dbx-mcp-{}", uuid::Uuid::new_v4().simple());
+
+        fn push_field(body: &mut Vec<u8>, boundary: &str, name: &str, value: &str) {
+            body.extend_from_slice(
+                format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n")
+                    .as_bytes(),
+            );
+        }
+
+        let mut head = Vec::new();
+        if let Some(connection_id) = request.connection_id.as_deref().filter(|value| !value.is_empty()) {
+            push_field(&mut head, &boundary, "connectionId", connection_id);
+        }
+        if let Some(database) = request.database.as_deref().filter(|value| !value.is_empty()) {
+            push_field(&mut head, &boundary, "database", database);
+        }
+        if let Some(source_format) = request.source_format {
+            let value = serde_json::to_value(source_format)
+                .ok()
+                .and_then(|value| value.as_str().map(ToOwned::to_owned))
+                .ok_or_else(|| "Invalid table import source format.".to_string())?;
+            push_field(&mut head, &boundary, "sourceFormat", &value);
+        }
+        let parse_options =
+            serde_json::to_string(&request.parse_options).map_err(|error| format!("Invalid parse options: {error}"))?;
+        push_field(&mut head, &boundary, "parseOptions", &parse_options);
+        if let Some(preview_limit) = request.preview_limit {
+            push_field(&mut head, &boundary, "previewLimit", &preview_limit.to_string());
+        }
+        let safe_name = file_name.replace(['"', '\r', '\n'], "_");
+        head.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{safe_name}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        let tail = format!("\r\n--{boundary}--\r\n");
+        let content_length = head.len() as u64 + file_len + tail.len() as u64;
+
+        self.ensure_auth().await?;
+        let mut retried = false;
+        loop {
+            let cookie = self.auth.lock().await.session_cookie.clone();
+            let file = tokio::fs::File::open(&path)
+                .await
+                .map_err(|error| format!("Failed to read import file {}: {error}", path.display()))?;
+            let head_bytes = bytes::Bytes::from(head.clone());
+            let tail_bytes = bytes::Bytes::from(tail.clone());
+            let stream = futures::stream::once(async move { Ok::<bytes::Bytes, std::io::Error>(head_bytes) })
+                .chain(tokio_util::io::ReaderStream::new(file))
+                .chain(futures::stream::once(async move { Ok::<bytes::Bytes, std::io::Error>(tail_bytes) }));
+            let upload = self
+                .authorized_request(reqwest::Method::POST, "/api/import/preview", cookie)
+                .header(reqwest::header::CONTENT_TYPE, format!("multipart/form-data; boundary={boundary}"))
+                .header(reqwest::header::CONTENT_LENGTH, content_length)
+                .body(reqwest::Body::wrap_stream(stream));
+            let response =
+                upload.send().await.map_err(|error| format!("API request /api/import/preview failed: {error}"))?;
+            if response.status() == reqwest::StatusCode::UNAUTHORIZED && !retried && !self.password.is_empty() {
+                *self.auth.lock().await = WebAuthState::default();
+                self.ensure_auth().await?;
+                retried = true;
+                continue;
+            }
+            if !response.status().is_success() {
+                let status = response.status();
+                let details = response.text().await.unwrap_or_default();
+                return Err(format!("API request /api/import/preview failed: {status} {details}"));
+            }
+            return response.json().await.map_err(|error| format!("Invalid import preview response: {error}"));
+        }
+    }
+
+    /// Follow the Web import progress SSE stream until the terminal event and
+    /// convert it into the same summary shape the local importer returns.
+    async fn await_table_import(&self, import_id: &str) -> Result<dbx_core::table_import::TableImportSummary, String> {
+        use futures::StreamExt;
+
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct ImportProgress {
+            status: String,
+            rows_imported: usize,
+            total_rows: usize,
+            elapsed_ms: u128,
+            error: Option<String>,
+            #[serde(default)]
+            rows_failed: usize,
+            #[serde(default)]
+            failures: Vec<dbx_core::table_import::TableImportFailure>,
+            #[serde(default)]
+            failures_truncated: bool,
+        }
+
+        let response = self.request(reqwest::Method::GET, &format!("/api/import/progress/{import_id}"), None).await?;
+        let mut stream = response.bytes_stream();
+        let mut pending = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|error| format!("Import progress stream failed: {error}"))?;
+            pending.extend_from_slice(&chunk);
+            while let Some(index) = pending.iter().position(|byte| *byte == b'\n') {
+                let mut line = pending.drain(..=index).collect::<Vec<_>>();
+                while line.last().is_some_and(|byte| *byte == b'\n' || *byte == b'\r') {
+                    line.pop();
+                }
+                let line = String::from_utf8_lossy(&line);
+                let Some(data) = line.strip_prefix("data:") else { continue };
+                let data = data.trim();
+                if data.is_empty() {
+                    continue;
+                }
+                let progress: ImportProgress =
+                    serde_json::from_str(data).map_err(|error| format!("Invalid import progress event: {error}"))?;
+                match progress.status.as_str() {
+                    "done" => {
+                        return Ok(dbx_core::table_import::TableImportSummary {
+                            import_id: import_id.to_string(),
+                            rows_imported: progress.rows_imported,
+                            total_rows: progress.total_rows,
+                            elapsed_ms: progress.elapsed_ms,
+                            rows_failed: progress.rows_failed,
+                            failures: progress.failures,
+                            failures_truncated: progress.failures_truncated,
+                        });
+                    }
+                    "error" => {
+                        return Err(progress.error.unwrap_or_else(|| format!("Import {import_id} failed.")));
+                    }
+                    "cancelled" => return Err(format!("Import {import_id} was cancelled.")),
+                    _ => {}
+                }
+            }
+        }
+        Err(format!("Import progress stream closed before import {import_id} finished."))
     }
 
     async fn list_mongo_collections(&self, connection_id: &str, database: &str) -> Result<Vec<CollectionInfo>, String> {
@@ -1962,6 +2150,33 @@ impl DbxBackend for LocalBackend {
         dbx_core::query::plugin_plan::explain_estimated_plan_for_mcp(&self.state, request).await
     }
 
+    async fn preview_table_import(
+        &self,
+        request: dbx_core::table_import::TableImportPreviewRequest,
+    ) -> Result<dbx_core::table_import::TableImportPreview, String> {
+        dbx_core::table_import::preview_table_import_file_with_state(&self.state, request).await
+    }
+
+    async fn import_table_file(
+        &self,
+        request: dbx_core::table_import::TableImportRequest,
+    ) -> Result<dbx_core::table_import::TableImportSummary, String> {
+        let db_type = dbx_core::transfer::get_db_type(&self.state, &request.connection_id).await?;
+        let pool_key = self.state.get_or_create_pool(&request.connection_id, Some(&request.database)).await?;
+        dbx_core::table_import::import_table_file_core(
+            &self.state,
+            &request,
+            &db_type,
+            &pool_key,
+            |import_id| {
+                let import_id = import_id.to_string();
+                Box::pin(async move { dbx_core::transfer::is_cancelled(&import_id).await })
+            },
+            |_progress| {},
+        )
+        .await
+    }
+
     async fn execute_batch(
         &self,
         connection: &ConnectionConfig,
@@ -2556,6 +2771,41 @@ impl DbxBackend for WebBackend {
             .json()
             .await
             .map_err(|error| format!("Invalid estimated plan response: {error}"))
+    }
+
+    async fn preview_table_import(
+        &self,
+        request: dbx_core::table_import::TableImportPreviewRequest,
+    ) -> Result<dbx_core::table_import::TableImportPreview, String> {
+        self.upload_table_import_preview(request).await
+    }
+
+    async fn import_table_file(
+        &self,
+        request: dbx_core::table_import::TableImportRequest,
+    ) -> Result<dbx_core::table_import::TableImportSummary, String> {
+        let import_id = request.import_id.clone();
+        let source_ref = request.source_ref.clone();
+        let response =
+            match self.request(reqwest::Method::POST, "/api/import/execute", Some(json!({ "request": request }))).await
+            {
+                Ok(response) => response,
+                Err(error) => {
+                    if let Some(source_ref) = source_ref.as_deref() {
+                        let _ = self.release_table_import_source(source_ref).await;
+                    }
+                    return Err(error);
+                }
+            };
+        let accepted: Value = response.json().await.map_err(|error| format!("Invalid import response: {error}"))?;
+        let import_id = accepted.get("importId").and_then(Value::as_str).map(str::to_owned).unwrap_or(import_id);
+        self.await_table_import(&import_id).await
+    }
+
+    async fn release_table_import_source(&self, source_ref: &str) -> Result<(), String> {
+        self.request(reqwest::Method::POST, "/api/import/source/release", Some(json!({ "sourceRef": source_ref })))
+            .await?;
+        Ok(())
     }
 
     async fn execute_batch(
@@ -5291,6 +5541,178 @@ mod tests {
         assert_eq!(result.messages[0].key.as_deref(), Some("orders.failed"));
         assert_eq!(result.messages[0].payload_text.as_deref(), Some("{}"));
         server.join().unwrap();
+    }
+
+    fn read_http_request(stream: &mut std::net::TcpStream) -> (String, Vec<u8>) {
+        let mut request = Vec::new();
+        let mut buffer = [0_u8; 4096];
+        let header_end = loop {
+            let count = stream.read(&mut buffer).unwrap();
+            assert!(count > 0, "connection closed before HTTP headers");
+            request.extend_from_slice(&buffer[..count]);
+            if let Some(position) = request.windows(4).position(|window| window == b"\r\n\r\n") {
+                break position + 4;
+            }
+        };
+        let headers = String::from_utf8_lossy(&request[..header_end]).to_string();
+        let content_length = headers
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length").then(|| value.trim().parse::<usize>().unwrap())
+            })
+            .unwrap_or(0);
+        while request.len() < header_end + content_length {
+            let count = stream.read(&mut buffer).unwrap();
+            assert!(count > 0, "connection closed before HTTP body");
+            request.extend_from_slice(&buffer[..count]);
+        }
+        (headers, request[header_end..header_end + content_length].to_vec())
+    }
+
+    #[tokio::test]
+    async fn web_table_import_uploads_file_then_streams_progress() {
+        use dbx_core::table_import::{
+            TableImportColumnMapping, TableImportConflictPolicy, TableImportMode, TableImportParseOptions,
+            TableImportPreviewRequest, TableImportRequest, TableImportSourceFormat,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let temp = std::env::temp_dir().join(format!("dbx-import-{}.csv", uuid::Uuid::new_v4()));
+        std::fs::write(&temp, b"ICCID,MSISDN\n898600,13800000000\n").unwrap();
+        let (sender, receiver) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let mut recorded = Vec::new();
+            for index in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let (head, body) = read_http_request(&mut stream);
+                let (content_type, response_body) = match index {
+                    0 => (
+                        "application/json",
+                        json!({
+                            "fileName": "data.csv",
+                            "filePath": "/data/tmp/table_import/source-ref-data.csv",
+                            "sourceRef": "source-ref",
+                            "fileType": "csv",
+                            "sizeBytes": 30,
+                            "columns": ["ICCID", "MSISDN"],
+                            "rows": [["898600", "13800000000"]],
+                            "totalRows": 1,
+                            "totalRowsExact": true,
+                            "sourceFingerprint": "fingerprint",
+                        })
+                        .to_string(),
+                    ),
+                    1 => ("application/json", json!({ "importId": "import-1" }).to_string()),
+                    _ => (
+                        "text/event-stream",
+                        format!(
+                            "data: {}\n\ndata: {}\n\n",
+                            json!({
+                                "importId": "import-1", "status": "running", "phase": "writing",
+                                "rowsImported": 0, "totalRows": 1, "totalRowsExact": true,
+                                "bytesRead": 0, "totalBytes": 30, "elapsedMs": 1, "error": null
+                            }),
+                            json!({
+                                "importId": "import-1", "status": "done", "phase": "done",
+                                "rowsImported": 1, "totalRows": 1, "totalRowsExact": true,
+                                "bytesRead": 30, "totalBytes": 30, "elapsedMs": 2, "error": null,
+                                "rowsFailed": 0, "failures": [], "failuresTruncated": false
+                            })
+                        ),
+                    ),
+                };
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response_body}",
+                    response_body.len()
+                )
+                .unwrap();
+                recorded.push((head, body));
+            }
+            let _ = sender.send(recorded);
+        });
+
+        let backend =
+            WebBackend::new_with_config(format!("http://{address}"), String::new(), None, None, None, false, None)
+                .unwrap();
+        backend.auth.lock().await.checked = true;
+        let parse_options = TableImportParseOptions::default();
+        let preview = backend
+            .preview_table_import(TableImportPreviewRequest {
+                file_path: temp.to_string_lossy().into_owned(),
+                connection_id: Some("conn-1".into()),
+                database: Some("demo".into()),
+                source_ref: None,
+                source_format: Some(TableImportSourceFormat::Csv),
+                parse_options: parse_options.clone(),
+                preview_limit: Some(10),
+            })
+            .await
+            .unwrap();
+        assert_eq!(preview.columns, vec!["ICCID".to_string(), "MSISDN".to_string()]);
+        assert_eq!(preview.source_ref.as_deref(), Some("source-ref"));
+        assert_eq!(preview.file_path, "/data/tmp/table_import/source-ref-data.csv");
+
+        let summary = backend
+            .import_table_file(TableImportRequest {
+                import_id: "import-1".into(),
+                connection_id: "conn-1".into(),
+                database: "demo".into(),
+                schema: String::new(),
+                table: "target".into(),
+                file_path: preview.file_path.clone(),
+                source_ref: preview.source_ref.clone(),
+                source_format: Some(TableImportSourceFormat::Csv),
+                parse_options,
+                mappings: vec![TableImportColumnMapping {
+                    source_column: "ICCID".into(),
+                    target_column: "ICCID".into(),
+                    target_data_type: None,
+                    generator: None,
+                }],
+                mode: TableImportMode::Append,
+                create_table: true,
+                batch_size: 0,
+                date_time_format: None,
+                prepared_source: None,
+                retain_source: false,
+                conflict_policy: Some(TableImportConflictPolicy::Error),
+                skip_duplicate_rows: false,
+                continue_on_error: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(summary.import_id, "import-1");
+        assert_eq!(summary.rows_imported, 1);
+        assert_eq!(summary.total_rows, 1);
+
+        let recorded = receiver.recv().unwrap();
+        let preview_head = recorded[0].0.to_ascii_lowercase();
+        assert!(preview_head.starts_with("post /api/import/preview http/1.1"), "{}", recorded[0].0);
+        assert!(preview_head.contains("content-type: multipart/form-data; boundary="), "{}", recorded[0].0);
+        let multipart = String::from_utf8_lossy(&recorded[0].1).to_string();
+        assert!(multipart.contains("name=\"connectionId\"\r\n\r\nconn-1\r\n"));
+        assert!(multipart.contains("name=\"database\"\r\n\r\ndemo\r\n"));
+        assert!(multipart.contains("name=\"sourceFormat\"\r\n\r\ncsv\r\n"));
+        assert!(multipart.contains("name=\"previewLimit\"\r\n\r\n10\r\n"));
+        assert!(multipart.contains("name=\"parseOptions\"\r\n\r\n{"));
+        assert!(multipart.contains("name=\"file\"; filename=\"dbx-import-"));
+        assert!(multipart.contains("898600,13800000000"));
+
+        assert!(recorded[1].0.starts_with("POST /api/import/execute HTTP/1.1"), "{}", recorded[1].0);
+        let execute_request: Value = serde_json::from_slice(&recorded[1].1).unwrap();
+        assert_eq!(execute_request["request"]["createTable"], true);
+        assert_eq!(execute_request["request"]["table"], "target");
+        assert_eq!(execute_request["request"]["filePath"], "/data/tmp/table_import/source-ref-data.csv");
+        assert_eq!(execute_request["request"]["sourceRef"], "source-ref");
+        assert_eq!(execute_request["request"]["mappings"][0]["targetColumn"], "ICCID");
+
+        assert!(recorded[2].0.starts_with("GET /api/import/progress/import-1 HTTP/1.1"), "{}", recorded[2].0);
+        server.join().unwrap();
+        let _ = std::fs::remove_file(temp);
     }
 
     #[tokio::test]

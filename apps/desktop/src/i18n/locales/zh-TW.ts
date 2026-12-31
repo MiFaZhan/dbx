@@ -10892,6 +10892,7 @@ export default withEnglishFallback({
     mcpToolExplainQuery: "檢視 SQL 執行計畫",
     mcpToolExecuteQuery: "執行 SQL / Mongo 命令",
     mcpToolExecuteBatch: "批次執行 SQL",
+    mcpToolImportTableData: "匯入資料表資料",
     mcpToolOpenSession: "開啟查詢工作階段",
     mcpToolBeginTransaction: "開始交易",
     mcpToolCommitTransaction: "提交交易",

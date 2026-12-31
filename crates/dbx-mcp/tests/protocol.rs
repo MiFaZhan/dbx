@@ -506,9 +506,9 @@ async fn initializes_lists_tools_and_calls_a_tool() {
     let names = tools.tools.iter().map(|tool| tool.name.as_ref()).collect::<Vec<_>>();
     // Includes the 22 product-provider tools (14 Nacos + 8 Consul).
     #[cfg(feature = "mq-admin")]
-    assert_eq!(names.len(), 51);
+    assert_eq!(names.len(), 52);
     #[cfg(not(feature = "mq-admin"))]
-    assert_eq!(names.len(), 49);
+    assert_eq!(names.len(), 50);
     #[cfg(feature = "mq-admin")]
     assert!(names.contains(&"dbx_peek_messages"));
     #[cfg(not(feature = "mq-admin"))]
@@ -523,6 +523,7 @@ async fn initializes_lists_tools_and_calls_a_tool() {
     assert!(names.contains(&"dbx_salesforce_apply_write"));
     assert!(names.contains(&"dbx_execute_and_show"));
     assert!(names.contains(&"dbx_execute_batch"));
+    assert!(names.contains(&"dbx_import_table_data"));
     assert!(names.contains(&"dbx_query"));
     assert!(names.contains(&"dbx_explain_query"));
     assert!(names.contains(&"dbx_list_routines"));
@@ -1404,4 +1405,272 @@ async fn explain_query_advertises_read_only_annotation_and_timeout_schema() {
 
     client.cancel().await.expect("close MCP client");
     server_task.abort();
+}
+
+struct TableImportBackend {
+    policy: McpGlobalPolicy,
+    connections: Vec<ConnectionConfig>,
+    preview_source_ref: Option<String>,
+    preview_requests: Mutex<Vec<dbx_core::table_import::TableImportPreviewRequest>>,
+    import_requests: Mutex<Vec<dbx_core::table_import::TableImportRequest>>,
+    released_sources: Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl DbxBackend for TableImportBackend {
+    async fn load_mcp_global_policy(&self) -> Result<McpGlobalPolicy, String> {
+        Ok(self.policy.clone())
+    }
+
+    async fn load_connections(&self) -> Result<Vec<ConnectionConfig>, String> {
+        Ok(self.connections.clone())
+    }
+
+    async fn execute_agent_tool(
+        &self,
+        _connection: &ConnectionConfig,
+        _database: &str,
+        tool_name: &str,
+        _arguments: Value,
+        _permissions: AgentSqlPermissions,
+    ) -> ToolResult {
+        ToolResult {
+            tool_call_id: "import-test".to_string(),
+            tool_name: tool_name.to_string(),
+            content: "not exercised".to_string(),
+            is_error: true,
+            explain_data: None,
+        }
+    }
+
+    async fn add_connection_for_mcp(&self, config: ConnectionConfig) -> Result<ConnectionConfig, String> {
+        Ok(config)
+    }
+
+    async fn update_connection_credentials_for_mcp(
+        &self,
+        _update: dbx_core::storage::McpConnectionCredentialUpdate,
+    ) -> Result<dbx_core::storage::McpUpdateConnectionsResult, String> {
+        Err("not exercised".to_string())
+    }
+
+    async fn duplicate_connection_for_mcp(
+        &self,
+        _source_id: &str,
+        _copy_id: &str,
+        _copy_name: &str,
+    ) -> Result<ConnectionConfig, String> {
+        Err("not exercised".to_string())
+    }
+
+    async fn remove_connection_for_mcp(&self, _connection_id: &str) -> Result<bool, String> {
+        Ok(true)
+    }
+
+    async fn preview_table_import(
+        &self,
+        request: dbx_core::table_import::TableImportPreviewRequest,
+    ) -> Result<dbx_core::table_import::TableImportPreview, String> {
+        self.preview_requests.lock().unwrap().push(request);
+        Ok(dbx_core::table_import::TableImportPreview {
+            file_name: "import.xlsx".to_string(),
+            file_path: "/tmp/upload/import.xlsx".to_string(),
+            source_ref: self.preview_source_ref.clone(),
+            file_type: "xlsx".to_string(),
+            size_bytes: 128,
+            columns: vec!["ICCID".to_string(), "MSISDN".to_string(), "IMSI".to_string()],
+            rows: vec![vec![json!("898600"), json!("8618600000000"), Value::Null]],
+            additional_inference_rows: Vec::new(),
+            total_rows: 2,
+            total_rows_exact: true,
+            source_fingerprint: "fingerprint".to_string(),
+            effective_encoding: None,
+            sheets: Vec::new(),
+        })
+    }
+
+    async fn import_table_file(
+        &self,
+        request: dbx_core::table_import::TableImportRequest,
+    ) -> Result<dbx_core::table_import::TableImportSummary, String> {
+        let import_id = request.import_id.clone();
+        self.import_requests.lock().unwrap().push(request);
+        Ok(dbx_core::table_import::TableImportSummary {
+            import_id,
+            rows_imported: 2,
+            total_rows: 2,
+            elapsed_ms: 5,
+            rows_failed: 0,
+            failures: Vec::new(),
+            failures_truncated: false,
+        })
+    }
+
+    async fn release_table_import_source(&self, source_ref: &str) -> Result<(), String> {
+        self.released_sources.lock().unwrap().push(source_ref.to_string());
+        Ok(())
+    }
+}
+
+fn import_backend(
+    policy: McpGlobalPolicy,
+    db_type: DatabaseType,
+    preview_source_ref: Option<&str>,
+) -> Arc<TableImportBackend> {
+    Arc::new(TableImportBackend {
+        policy,
+        connections: vec![serde_json::from_value(json!({
+            "id": "import-conn",
+            "name": "import-conn",
+            "db_type": db_type,
+            "host": "localhost",
+            "port": 3306,
+            "username": "root",
+            "password": "",
+            "database": "demo",
+            "ssl": false
+        }))
+        .expect("import test connection")],
+        preview_source_ref: preview_source_ref.map(str::to_owned),
+        preview_requests: Mutex::new(Vec::new()),
+        import_requests: Mutex::new(Vec::new()),
+        released_sources: Mutex::new(Vec::new()),
+    })
+}
+
+async fn call_import_tool(backend: Arc<TableImportBackend>, arguments: Value) -> rmcp::model::CallToolResult {
+    let (server_transport, client_transport) = tokio::io::duplex(32 * 1024);
+    let server = DbxMcpServer::with_runtime_options(backend, McpScope::default(), false);
+    let server_task = tokio::spawn(async move { server.serve(server_transport).await });
+    let client = ().serve(client_transport).await.expect("initialize MCP client");
+    let result = client
+        .peer()
+        .call_tool(
+            CallToolRequestParams::new("dbx_import_table_data")
+                .with_arguments(arguments.as_object().cloned().unwrap_or_default()),
+        )
+        .await
+        .expect("call import table data");
+    client.cancel().await.expect("close MCP client");
+    server_task.abort();
+    result
+}
+
+#[tokio::test]
+async fn import_table_data_creates_table_with_auto_mappings() {
+    let backend =
+        import_backend(McpGlobalPolicy { allow_dangerous_sql: true, ..Default::default() }, DatabaseType::Mysql, None);
+    let result = call_import_tool(
+        backend.clone(),
+        json!({
+            "connection_id": "import-conn",
+            "table": "excel_import_test",
+            "file_path": "/tmp/import.xlsx",
+            "create_table": true
+        }),
+    )
+    .await;
+
+    assert_ne!(result.is_error, Some(true), "{result:?}");
+    let text = result.content[0].as_text().expect("text response").text.clone();
+    assert!(text.contains("Imported 2 row(s) into demo.excel_import_test"), "{text}");
+    let structured = result.structured_content.expect("structured content");
+    assert_eq!(structured["rowsImported"], 2);
+    assert_eq!(structured["createdTable"], true);
+    assert_eq!(structured["mappings"][0]["sourceColumn"], "ICCID");
+    assert_eq!(structured["mappings"][0]["targetColumn"], "ICCID");
+
+    let requests = backend.import_requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    let request = &requests[0];
+    assert_eq!(request.connection_id, "import-conn");
+    assert_eq!(request.database, "demo");
+    assert_eq!(request.table, "excel_import_test");
+    assert!(request.create_table);
+    assert_eq!(request.mappings.len(), 3);
+    assert_eq!(request.mappings[2].target_column, "IMSI");
+    assert_eq!(request.conflict_policy, Some(dbx_core::table_import::TableImportConflictPolicy::Error));
+    assert!(!request.skip_duplicate_rows);
+    assert_eq!(request.file_path, "/tmp/upload/import.xlsx");
+}
+
+#[tokio::test]
+async fn import_table_data_preview_only_maps_and_releases_uploaded_source() {
+    let backend = import_backend(McpGlobalPolicy::default(), DatabaseType::Postgres, Some("source-ref"));
+    let result = call_import_tool(
+        backend.clone(),
+        json!({
+            "connection_id": "import-conn",
+            "table": "target",
+            "file_path": "/tmp/import.xlsx",
+            "preview_only": true,
+            "max_preview_rows": 5,
+            "mappings": [{
+                "source_column": "ICCID",
+                "target_column": "iccid",
+                "target_data_type": "VARCHAR(32)"
+            }]
+        }),
+    )
+    .await;
+
+    assert_ne!(result.is_error, Some(true), "{result:?}");
+    let text = result.content[0].as_text().expect("text response").text.clone();
+    assert!(text.contains("Rows: 2 | Columns: ICCID, MSISDN, IMSI"), "{text}");
+    assert!(text.contains("ICCID -> iccid"), "{text}");
+    let structured = result.structured_content.expect("structured content");
+    assert_eq!(structured["preview"], true);
+    assert_eq!(structured["mappings"][0]["targetDataType"], "VARCHAR(32)");
+    assert_eq!(structured["mappings"].as_array().unwrap().len(), 1);
+
+    assert!(backend.import_requests.lock().unwrap().is_empty());
+    assert_eq!(backend.preview_requests.lock().unwrap()[0].preview_limit, Some(5));
+    assert_eq!(backend.released_sources.lock().unwrap().as_slice(), ["source-ref".to_string()]);
+}
+
+#[tokio::test]
+async fn import_table_data_enforces_write_policy_and_dangerous_sql_scope() {
+    let read_only =
+        import_backend(McpGlobalPolicy { read_only: true, ..Default::default() }, DatabaseType::Mysql, None);
+    let denied = call_import_tool(
+        read_only.clone(),
+        json!({"connection_id": "import-conn", "table": "target", "file_path": "/tmp/import.xlsx"}),
+    )
+    .await;
+    assert_eq!(denied.is_error, Some(true));
+    let text = denied.content[0].as_text().expect("text response").text.clone();
+    assert!(text.contains("MCP_READ_ONLY"), "{text}");
+    assert!(read_only.import_requests.lock().unwrap().is_empty());
+
+    let preview = call_import_tool(
+        read_only.clone(),
+        json!({"connection_id": "import-conn", "table": "target", "file_path": "/tmp/import.xlsx", "preview_only": true}),
+    )
+    .await;
+    assert_ne!(preview.is_error, Some(true), "{preview:?}");
+
+    let no_dangerous = import_backend(McpGlobalPolicy::default(), DatabaseType::Mysql, None);
+    let blocked = call_import_tool(
+        no_dangerous,
+        json!({
+            "connection_id": "import-conn",
+            "table": "target",
+            "file_path": "/tmp/import.xlsx",
+            "create_table": true
+        }),
+    )
+    .await;
+    assert_eq!(blocked.is_error, Some(true));
+    let text = blocked.content[0].as_text().expect("text response").text.clone();
+    assert!(text.contains("SQL_BLOCKED"), "{text}");
+
+    let redis = import_backend(McpGlobalPolicy::default(), DatabaseType::Redis, None);
+    let unsupported = call_import_tool(
+        redis,
+        json!({"connection_id": "import-conn", "table": "target", "file_path": "/tmp/import.xlsx"}),
+    )
+    .await;
+    assert_eq!(unsupported.is_error, Some(true));
+    let text = unsupported.content[0].as_text().expect("text response").text.clone();
+    assert!(text.contains("IMPORT_UNSUPPORTED"), "{text}");
 }

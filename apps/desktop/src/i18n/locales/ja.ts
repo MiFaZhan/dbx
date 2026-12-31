@@ -12117,6 +12117,7 @@ export default withEnglishFallback({
     mcpToolExplainQuery: "SQLクエリの実行計画を取得",
     mcpToolExecuteQuery: "SQL / Mongo コマンドを実行",
     mcpToolExecuteBatch: "SQL バッチを実行",
+    mcpToolImportTableData: "テーブルデータをインポート",
     mcpToolOpenSession: "クエリセッションを開く",
     mcpToolBeginTransaction: "トランザクションを開始",
     mcpToolCommitTransaction: "トランザクションをコミット",

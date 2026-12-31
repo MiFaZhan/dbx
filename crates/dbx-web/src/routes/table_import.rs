@@ -4,6 +4,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use axum::body::Bytes;
 use axum::extract::{Multipart, Path, State};
+use axum::http::HeaderMap;
 use axum::response::sse::{Event, Sse};
 use axum::Json;
 use dbx_core::table_import::{
@@ -311,12 +312,28 @@ where
 
 pub async fn execute_import(
     State(state): State<Arc<WebState>>,
+    headers: HeaderMap,
     Json(body): Json<ExecuteImportWrapper>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let started_at = Instant::now();
     let mut req = body.request;
     let file_path = validated_uploaded_import_path(&state.data_dir, &req.file_path)?;
     req.file_path = file_path.to_string_lossy().to_string();
+
+    // MCP-originated imports must satisfy the same access/read-only/production
+    // policy the MCP server enforces, even if the header was sent directly.
+    let policy_check = if req.create_table || matches!(&req.mode, table_import::TableImportMode::Truncate) {
+        super::mcp_policy::ensure_dangerous_write(&state, &headers, &req.connection_id, &req.database, "Table import")
+            .await
+    } else {
+        super::mcp_policy::ensure_write(&state, &headers, &req.connection_id, &req.database, "Table import").await
+    };
+    if let Err(error) = policy_check {
+        if !req.retain_source {
+            cleanup_uploaded_import_source(&req.file_path).await;
+        }
+        return Err(error);
+    }
 
     // Reject import early if the connection is read-only
     if let Some(name) = dbx_core::query::connection_readonly_name(&state.app, &req.connection_id).await {

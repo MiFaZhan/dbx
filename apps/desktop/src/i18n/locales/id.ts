@@ -11227,6 +11227,7 @@ export default withEnglishFallback({
     mcpToolExplainQuery: "Lihat rencana eksekusi kueri SQL",
     mcpToolExecuteQuery: "Eksekusi SQL / perintah Mongo",
     mcpToolExecuteBatch: "Eksekusi batch SQL",
+    mcpToolImportTableData: "Impor data tabel",
     mcpToolOpenSession: "Buka sesi kueri",
     mcpToolBeginTransaction: "Mulai transaksi",
     mcpToolCommitTransaction: "Commit transaksi",

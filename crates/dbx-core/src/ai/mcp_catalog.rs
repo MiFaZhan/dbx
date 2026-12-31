@@ -174,6 +174,12 @@ pub const TOOLS: &[McpToolDescriptor] = &[
             exclude: NON_SQL_SESSION,
         },
     ),
+    tool(
+        "dbx_import_table_data",
+        "sql.query",
+        Write,
+        McpCoverage::Capability { include: &[], capability: DatabaseCapability::TableImport, exclude: &[] },
+    ),
     tool("dbx_open_session", "sql.session", Read, SQL_QUERY),
     tool("dbx_begin_transaction", "sql.session", Write, TRANSACTIONS),
     tool("dbx_commit_transaction", "sql.session", Write, TRANSACTIONS),
@@ -554,6 +560,14 @@ mod tests {
         assert!(batch.contains(&DatabaseType::Postgres));
         assert!(!batch.contains(&DatabaseType::Redis) && !batch.contains(&DatabaseType::MongoDb));
         assert!(!batch.contains(&DatabaseType::Salesforce));
+
+        let import = descriptor("dbx_import_table_data").unwrap();
+        assert_eq!(import.toolset, "sql.query");
+        assert_eq!(import.access, McpAccessLevel::Write);
+        let import_types = import.coverage.database_types();
+        assert!(import_types.contains(&DatabaseType::Mysql) && import_types.contains(&DatabaseType::Sqlite));
+        assert!(!import_types.contains(&DatabaseType::Redis) && !import_types.contains(&DatabaseType::MongoDb));
+        assert!(!import_types.contains(&DatabaseType::Jdbc));
 
         assert_eq!(descriptor("dbx_begin_transaction").unwrap().coverage.database_types(), vec![DatabaseType::Mysql]);
         assert!(descriptor("dbx_add_connection").unwrap().coverage.database_types().is_empty());

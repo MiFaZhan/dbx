@@ -90,6 +90,7 @@ pub enum DatabaseCapability {
     SchemaSearch,
     TableDataEdit,
     SqlFileExecution,
+    TableImport,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -109,6 +110,8 @@ pub struct DatabaseCapabilityFlags {
     pub table_data_edit: Option<bool>,
     #[serde(default)]
     pub sql_file_execution: Option<bool>,
+    #[serde(default)]
+    pub table_import: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -164,6 +167,7 @@ impl DatabaseManifestEntry {
             DatabaseCapability::SchemaSearch => flags.schema_search,
             DatabaseCapability::TableDataEdit => flags.table_data_edit,
             DatabaseCapability::SqlFileExecution => flags.sql_file_execution,
+            DatabaseCapability::TableImport => flags.table_import,
         };
         explicit.unwrap_or_else(|| support_level_default(self.support_level, capability))
     }
@@ -176,7 +180,7 @@ fn support_level_default(level: DatabaseSupportLevel, capability: DatabaseCapabi
         SqlFileExecution => true,
         MetadataBrowse | ObjectBrowser => level != DatabaseSupportLevel::Connect,
         SchemaSearch => matches!(level, DatabaseSupportLevel::Understand | DatabaseSupportLevel::Operate),
-        TableDataEdit => level == DatabaseSupportLevel::Operate,
+        TableDataEdit | TableImport => level == DatabaseSupportLevel::Operate,
         ObjectSource => false,
     }
 }

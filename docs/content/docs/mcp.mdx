@@ -191,6 +191,7 @@ DBX MCP provides the following tools (availability depends on build features and
 | `dbx_query` | Run one read-only SQL statement (SELECT, SHOW, DESC/DESCRIBE, EXPLAIN or WITH), with optional per-call `timeout_secs` (1–3600); writes, DDL, multi-statement scripts, EXPLAIN ANALYZE and locking reads are rejected |
 | `dbx_explain_query` | Return the dialect-aware estimated execution plan (structured summary and raw plan) for one read-only SQL query without executing it (no EXPLAIN ANALYZE), with optional `timeout_secs` (1–60) |
 | `dbx_execute_batch` | Execute a SQL script containing multiple statements in one call, returning a result per statement (or a single merged result with `use_transaction` on a multi-statement script), with optional per-call `timeout_secs` (1–3600) |
+| `dbx_import_table_data` | Import a CSV/TSV/JSON/Excel/SQL/Parquet file into a table with the native importer; `create_table: true` creates the table from the file header and inferred types, `preview_only: true` returns columns and sample rows without writing |
 | `dbx_open_session` | Open a stateful SQL query session pinned to one backend connection |
 | `dbx_begin_transaction` | Begin a transaction on a transaction-enabled native MySQL or SQL Server session |
 | `dbx_commit_transaction` | Commit the active session transaction after the database acknowledges `COMMIT` |

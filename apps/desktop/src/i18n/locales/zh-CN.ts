@@ -13349,6 +13349,7 @@ export default withEnglishFallback({
     mcpToolExplainQuery: "查看 SQL 执行计划",
     mcpToolExecuteQuery: "执行 SQL / Mongo 命令",
     mcpToolExecuteBatch: "批量执行 SQL",
+    mcpToolImportTableData: "导入表数据",
     mcpToolOpenSession: "打开查询会话",
     mcpToolBeginTransaction: "开始事务",
     mcpToolCommitTransaction: "提交事务",
