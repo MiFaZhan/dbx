@@ -2,6 +2,9 @@ name: Build MCP Test Binary
 
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - build-mcp-test
 
 jobs:
   windows-x64:
